@@ -1,6 +1,6 @@
 #!/bin/bash
 # SPDX-License-Identifier: GPL-3.0-or-later
-# Shows the Agents panel in the right sidebar and refreshes its data every 15 seconds.
+# Shows the Agents panel in the right sidebar and refreshes its data when an agent event arrives.
 # Run it in a cmux tab (it needs the cmux socket). It starts the refresh loop in the background, apart from the tab,
 # and returns: closing the tab does not stop the loop. A second run stops the running loop and starts a fresh one,
 # so the same command also repairs a loop that lost cmux. "agents-watch.sh --stop" only stops it.
@@ -11,14 +11,30 @@ pidfile="$cache/watch.pid"
 log="$cache/watch.log"
 
 if [ "${1:-}" = "--loop" ]; then
+  # A pass runs after an agent hook event of cmux (a session starts or ends, a turn starts or ends, a session asks),
+  # and at the latest every 5 minutes, for the marks that only time changes (quiet, limits, tools read from the screen).
+  # The wait starts at the event number from before the pass, so an event during the pass starts the next pass at once.
+  # A pass takes about 1 second; the 3-second pause after it joins a burst of events into one pass.
+  events=(--name agent.hook.SessionStart --name agent.hook.UserPromptSubmit --name agent.hook.Stop
+    --name agent.hook.SubagentStop --name agent.hook.Notification --name agent.hook.SessionEnd)
   while :; do
     # The log keeps error lines only; past 1 MB it starts again.
     [ "$(stat -f %z "$log" 2>/dev/null || echo 0)" -gt 1048576 ] && : > "$log"
+    seq="$(cmux events --snapshot 2>/dev/null | python3 -c 'import json, sys; print(json.load(sys.stdin)["resume"]["latest_seq"])' 2>/dev/null)"
     python3 "$here/label-tabs.py" || echo "agents-watch: label-tabs.py failed at $(date '+%H:%M:%S')" >&2
-    sleep 15
+    if ! [[ "$seq" =~ ^[0-9]+$ ]]; then
+      echo "agents-watch: cmux gave no event number at $(date '+%H:%M:%S'); next pass in 60 seconds" >&2
+      sleep 60
+      continue
+    fi
+    start=$SECONDS
+    # Exit 0: a matching event came. Exit 1 after 300 seconds: none came. An error at once: wait, so a lost socket
+    # does not turn the loop into a fast one.
+    cmux events --after "$seq" --limit 1 --timeout 300 --no-ack --no-heartbeat "${events[@]}" >/dev/null 2>&1 \
+      || [ $((SECONDS - start)) -ge 290 ] || sleep 30
+    sleep 3
   done
 fi
-
 umask 077
 mkdir -p "$cache"
 old="$(cat "$pidfile" 2>/dev/null)"

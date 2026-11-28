@@ -749,13 +749,13 @@ const entries = computed(() => (limitsShown() ? [] : view().rows));
 // The project strip: the "@train", "@queue" and "@unpushed" parts that label-tabs.py puts in a workspace description.
 // Read from every workspace, also when the list shows one workspace only.
 const STRIP = { train: ["train", "secondary"], queue: ["run", "#FF9F0A"], unpushed: ["unpushed", "#FF9F0A"] };
-// The watcher writes "@beat: <epoch>" once a minute. With none, or one older than 2 minutes, the data stops
+// The watcher writes "@beat: <epoch>" at each pass, at least every 5 minutes. With none, or one older than 400 seconds, the data stops
 // changing: the header says so, because the views and the start menu go on showing what they last got.
 const WATCHER_HINT = "the watcher is not running; run ~/.config/cmux/scripts/agents-watch.sh (Ctrl+Cmd+A if you set the shortcut)";
 const watcherOff = () => {
   const now = data.clock()?.epoch ?? 0;
   const part = (data.workspaces() ?? []).flatMap((w) => descOf(w).split(" | ")).find((p) => p.startsWith("@beat: "));
-  return now > 0 && (!part || now - Number(part.slice(7)) > 120);
+  return now > 0 && (!part || now - Number(part.slice(7)) > 400);
 };
 
 // The Limits view: "@limits: claude,5h,42,14:10,1794650000;codex,week,4,Sat 09:39,1794600000;grok,,,,0".
@@ -898,7 +898,7 @@ const limits = computed(() => {
     const value = "$" + sums[who].sum.toFixed(2) + " · " + sums[who].n + (sums[who].n === 1 ? " session" : " sessions");
     out.push({ key: "cost-" + who, label: "cost " + who, value, color: "secondary", copy: "cost " + who + " " + value, wsId: data.selectedId(), acct: who });
   }
-  if (out.length === 0) out.push({ key: "limit-none", label: "limits", value: watcherOff() ? "no data: " + WATCHER_HINT : "no data yet: the watcher writes it within 15 seconds", color: META, copy: "", wsId: data.selectedId() });
+  if (out.length === 0) out.push({ key: "limit-none", label: "limits", value: watcherOff() ? "no data: " + WATCHER_HINT : "no data yet: the watcher writes it within 5 minutes", color: META, copy: "", wsId: data.selectedId() });
   return out;
 });
 // The Limits view groups the lines of limits() per account: a muted header with the account name, then its tools with
@@ -1126,7 +1126,7 @@ function hiveUrl(mark, view, sel) {
 function openViews(view, sel, mark) {
   const url = hiveUrl(mark, view, sel);
   if (url) cmux("browser.open_split", { url, workspace_id: data.selectedId(), focus: true });
-  else log("views: the description carries no home folder yet; the watcher writes it within 15 seconds");
+  else log("views: the description carries no home folder yet; the watcher writes it within 5 minutes");
 }
 
 // A click on a session in the hive page asks for a jump. A web page cannot call cmux, so the page puts the
@@ -1171,6 +1171,11 @@ function jump(row) {
 function newTab(wsId) {
   if (wsId) cmux("surface.create", { workspace_id: wsId, focus: true });
 }
+// The shell that stays in a tab when its command ends. A plain "exec $SHELL -l" loads your profile files again but not
+// the cmux shell setup, so a "claude" typed there could start without cmux's hooks and get no row in this panel (seen
+// 2026-11-28: ~/.zshrc put ~/.local/bin first in PATH). ZDOTDIR on cmux's integration folder loads that setup again,
+// as in a new cmux tab; it keeps your own ZDOTDIR in CMUX_ZSH_ZDOTDIR. A shell other than zsh ignores both.
+const STAY_SHELL = 'exec env ${ZDOTDIR:+"CMUX_ZSH_ZDOTDIR=$ZDOTDIR"} ${CMUX_SHELL_INTEGRATION_DIR:+"ZDOTDIR=$CMUX_SHELL_INTEGRATION_DIR"} "$SHELL" -l';
 // Opens a new tab that starts a tool with an account, through agent-run.sh of this kit (it sets the one folder
 // variable of the tool and reads no login data). The command has a fixed form: the tool is one of LAUNCH and the
 // account name holds only a-z, 0-9 and "-", so no text from a description reaches the shell. A tool from "@tools" starts by its
@@ -1183,7 +1188,7 @@ function launch(wsId, item, profile) {
   if (!wsId || !(extra ? EXTRA_ID.test(item.tool) && !TOOLS[item.tool] && EXTRA_CMD.test(item.cmd) : STARTS.includes(item.tool)) || !/^[a-z0-9-]{0,16}$/.test(who)) return;
   if (profile !== undefined && !(LAUNCH.includes(item.tool) && PROFILE.test(profile) && (item.profiles ?? []).includes(profile))) return;
   const run = extra ? item.cmd : PLAIN[item.tool] ?? (profile ? "AGENT_PROFILE=" + profile + " " : "") + (who ? "AGENT_ACCOUNT=" + who + " " : "") + '"$HOME/.config/cmux/scripts/agent-run.sh" ' + item.tool;
-  cmux("surface.create", { workspace_id: wsId, focus: true, initial_command: '"$SHELL" -lic \'' + run + '; exec "$SHELL" -l\'' });
+  cmux("surface.create", { workspace_id: wsId, focus: true, initial_command: '"$SHELL" -lic \'' + run + '; ' + STAY_SHELL + '\'' });
 }
 
 // A plain toggle of the control row: dim when off, primary on a light fill when on. At least 24 pt tall.
@@ -1264,7 +1269,7 @@ const inset = (entry) => () => (byState() || /^(?:[dc]:)?n:/.test(String(entry()
 function addAccount(wsId, tool) {
   if (!wsId || !LAUNCH.includes(tool)) return;
   const run = 'printf "New ' + TOOLS[tool] + ' account name (a-z, 0-9, -): "; read -r n; "$HOME/.config/cmux/scripts/agents-account-add.sh" ' + tool + ' "$n"';
-  cmux("surface.create", { workspace_id: wsId, focus: true, initial_command: '"$SHELL" -lic \'' + run + '; exec "$SHELL" -l\'' });
+  cmux("surface.create", { workspace_id: wsId, focus: true, initial_command: '"$SHELL" -lic \'' + run + '; ' + STAY_SHELL + '\'' });
 }
 // The menu of a group: a plain terminal first, then the tools found on this Mac. A tool with several accounts is a
 // submenu with its normal folder first, marked "default"; a tool with one account is one item. Last: add an account.
@@ -1542,7 +1547,7 @@ function openConfig(wsId, dir, name) {
   const rel = cfgPath(dir, name);
   if (!wsId || !rel) return;
   const run = 'sh -c "${EDITOR:-vi} \\"\\$1\\"" sh "$HOME/' + rel + '"';
-  cmux("surface.create", { workspace_id: wsId, focus: true, initial_command: '"$SHELL" -lic \'' + run + '; exec "$SHELL" -l\'' });
+  cmux("surface.create", { workspace_id: wsId, focus: true, initial_command: '"$SHELL" -lic \'' + run + '; ' + STAY_SHELL + '\'' });
 }
 // The submenu "Open config": the user files by tool, then the files of this project. No item when nothing exists.
 // The menu is built with the row or the header, so their keys carry cfgKey().

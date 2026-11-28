@@ -957,7 +957,7 @@ def write_hive(tree, live, titles, codex=None, inside=None):
 HISTORY_SECONDS = 30 * 86400  # the Rhythm view shows a month of days; the other views show one week at most
 HISTORY_SAMPLE = 60  # seconds between two context and cost samples of one session
 HISTORY_SAMPLE_SECONDS = 86400  # the views draw the samples of the last 12 hours at most
-HISTORY_GAP = 60  # a longer silence of the watcher (sleep, a stopped watcher) ends a block of the timeline
+HISTORY_GAP = 360  # a longer silence of the watcher (sleep, a stopped watcher) ends a block; it passes at least every 5 minutes
 HISTORY_BLOCKS = 20000
 HISTORY_STATES = ("working", "needs_input", "idle")
 

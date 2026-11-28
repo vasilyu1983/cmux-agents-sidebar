@@ -481,7 +481,7 @@ function drawTimeline(svg) {
     lanes.get(b[0]).push(b);
   }
   if (lanes.size === 0) {
-    empty(svg, ["No history in this range yet.", "The watcher (label-tabs.py) adds to the history every 15 seconds while it runs.",
+    empty(svg, ["No history in this range yet.", "The watcher (label-tabs.py) adds to the history at each pass while it runs.",
       "It covers Claude Code sessions: other tools publish no session state.", ...onlyOthers(["Claude Code"])]);
     return "Timeline: no data in the last " + dur(span) + "." + coverage(["Claude Code"]);
   }
@@ -930,7 +930,7 @@ function drawQueue(svg) {
   for (const b of hist.b) { const n = hist.s[b[0]].n; if (!newest[n] || b[3] >= newest[n][3]) newest[n] = b; }
   const rows = agents().filter((a) => a.s === "needs_input" || a.s === "idle").map((a) => {
     const b = newest[sessName(a.n)];
-    return { a, since: b && b[1] === a.s && now - b[3] < 120 ? now - b[2] : -1 };
+    return { a, since: b && b[1] === a.s && now - b[3] < 400 ? now - b[2] : -1 };
   }).sort((p, q) => (p.a.s === q.a.s ? q.since - p.since : p.a.s === "needs_input" ? -1 : 1));
   const W = Math.min(pageWidth(), 1100);
   const waits = answeredWaits(now - 604800), median = waits.length ? waits[Math.floor((waits.length - 1) / 2)] : 0;
@@ -1404,7 +1404,7 @@ function show() {
       when.textContent = "No data yet. Open this page from the \"views\" link of the Agents panel in cmux, or start the watcher.";
     } else {
       when.textContent = live
-        ? "Live: updated " + clock(pic.t) + ", again every 15 seconds." + JUMP + " Sessions of other tools keep the state from the moment the page opened."
+        ? "Live: updated " + clock(pic.t) + ", again after the next agent event." + JUMP + " Sessions of other tools keep the state from the moment the page opened."
         : "Fixed picture taken " + clock(pic.t) + ": no fresh data from the watcher." + JUMP + " Click \"views\" in the panel again for a new picture.";
       drawHive(pic);
       drawn = true;
@@ -1435,7 +1435,7 @@ function show() {
 }
 
 // label-tabs.py writes hive-data.js and history-data.js, each as one call of a function of this page. A live
-// file older than a minute means that the watcher stopped: the picture then stays as it is.
+// file older than 400 seconds means that the watcher stopped (it passes at least every 5 minutes): the picture then stays.
 let fresh = false, build = null;
 window.hiveLive = (raw) => {
   if (raw && Number.isFinite(raw.h) && raw.h > 0) {
@@ -1443,7 +1443,7 @@ window.hiveLive = (raw) => {
     else if (raw.h !== build) { location.reload(); return; }
   }
   const age = Math.abs(Date.now() / 1000 - (raw && Number.isFinite(raw.t) ? raw.t : 0));
-  fresh = age < 60 && merge(pic, raw);
+  fresh = age < 400 && merge(pic, raw);
 };
 window.hiveHistory = (raw) => { hist = tidyHistory(raw) || hist; };
 function load() {

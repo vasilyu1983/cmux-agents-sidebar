@@ -1020,15 +1020,15 @@ check("the group menu starts a plain terminal first, then each tool with each ac
   tap(withText((t) => t === "team")[0]);
   let calls = cmuxCalls().slice(before);
   must(calls.length === 1 && calls[0].method === "surface.create" && calls[0].params.workspace_id === "ws-bare", "got " + JSON.stringify(calls));
-  must(calls[0].params.initial_command === "\"$SHELL\" -lic 'AGENT_ACCOUNT=team \"$HOME/.config/cmux/scripts/agent-run.sh\" codex; exec \"$SHELL\" -l'", "command: " + calls[0].params.initial_command);
+  must(calls[0].params.initial_command === "\"$SHELL\" -lic 'AGENT_ACCOUNT=team \"$HOME/.config/cmux/scripts/agent-run.sh\" codex; exec env ${ZDOTDIR:+\"CMUX_ZSH_ZDOTDIR=$ZDOTDIR\"} ${CMUX_SHELL_INTEGRATION_DIR:+\"ZDOTDIR=$CMUX_SHELL_INTEGRATION_DIR\"} \"$SHELL\" -l'", "command: " + calls[0].params.initial_command);
   before = cmuxCalls().length;
   tap(withText((t) => t.endsWith("Codex…"))[0]);
   calls = cmuxCalls().slice(before);
-  must(calls.length === 1 && calls[0].params.initial_command === "\"$SHELL\" -lic 'printf \"New Codex account name (a-z, 0-9, -): \"; read -r n; \"$HOME/.config/cmux/scripts/agents-account-add.sh\" codex \"$n\"; exec \"$SHELL\" -l'", "add command: " + JSON.stringify(calls));
+  must(calls.length === 1 && calls[0].params.initial_command === "\"$SHELL\" -lic 'printf \"New Codex account name (a-z, 0-9, -): \"; read -r n; \"$HOME/.config/cmux/scripts/agents-account-add.sh\" codex \"$n\"; exec env ${ZDOTDIR:+\"CMUX_ZSH_ZDOTDIR=$ZDOTDIR\"} ${CMUX_SHELL_INTEGRATION_DIR:+\"ZDOTDIR=$CMUX_SHELL_INTEGRATION_DIR\"} \"$SHELL\" -l'", "add command: " + JSON.stringify(calls));
   before = cmuxCalls().length;
   tap(withText((t) => t === "New Grok")[0]);
   calls = cmuxCalls().slice(before);
-  must(calls.length === 1 && calls[0].params.initial_command === "\"$SHELL\" -lic 'AGENT_ACCOUNT=main \"$HOME/.config/cmux/scripts/agent-run.sh\" grok; exec \"$SHELL\" -l'", "grok command: " + JSON.stringify(calls));
+  must(calls.length === 1 && calls[0].params.initial_command === "\"$SHELL\" -lic 'AGENT_ACCOUNT=main \"$HOME/.config/cmux/scripts/agent-run.sh\" grok; exec env ${ZDOTDIR:+\"CMUX_ZSH_ZDOTDIR=$ZDOTDIR\"} ${CMUX_SHELL_INTEGRATION_DIR:+\"ZDOTDIR=$CMUX_SHELL_INTEGRATION_DIR\"} \"$SHELL\" -l'", "grok command: " + JSON.stringify(calls));
   before = cmuxCalls().length;
   tap(withText((t) => t === "New Terminal")[0]);
   calls = cmuxCalls().slice(before);
@@ -1106,7 +1106,7 @@ check("a start profile nests under the account and starts with AGENT_PROFILE; a 
   const once = [...new Set(withText((t) => ["New Claude", "New Codex", "normal", "sandbox", "ro", "$(id)", "A b", "x"].includes(t)).map((n) => n.props.text))];
   must(JSON.stringify(once) === JSON.stringify(["New Claude", "normal", "sandbox", "New Codex", "ro"]), "menu items: " + JSON.stringify(once));
   const run = (label, i = 0) => { const before = cmuxCalls().length; tap(withText((t) => t === label)[i]); return cmuxCalls().slice(before); };
-  const cmd = (inner) => "\"$SHELL\" -lic '" + inner + "; exec \"$SHELL\" -l'";
+  const cmd = (inner) => "\"$SHELL\" -lic '" + inner + "; exec env ${ZDOTDIR:+\"CMUX_ZSH_ZDOTDIR=$ZDOTDIR\"} ${CMUX_SHELL_INTEGRATION_DIR:+\"ZDOTDIR=$CMUX_SHELL_INTEGRATION_DIR\"} \"$SHELL\" -l'";
   let calls = run("sandbox");
   must(calls.length === 1 && calls[0].params.initial_command === cmd('AGENT_PROFILE=sandbox "$HOME/.config/cmux/scripts/agent-run.sh" claude'), "sandbox: " + JSON.stringify(calls));
   calls = run("ro");
@@ -1212,7 +1212,7 @@ check("a tool from @tools gets a flat item with a neutral dot and starts by its 
   const before = cmuxCalls().length;
   tap(withText((t) => t === "New Kiro CLI")[0]);
   const calls = cmuxCalls().slice(before);
-  must(calls.length === 1 && calls[0].method === "surface.create" && calls[0].params.initial_command === "\"$SHELL\" -lic 'kiro-cli; exec \"$SHELL\" -l'", "command: " + JSON.stringify(calls));
+  must(calls.length === 1 && calls[0].method === "surface.create" && calls[0].params.initial_command === "\"$SHELL\" -lic 'kiro-cli; exec env ${ZDOTDIR:+\"CMUX_ZSH_ZDOTDIR=$ZDOTDIR\"} ${CMUX_SHELL_INTEGRATION_DIR:+\"ZDOTDIR=$CMUX_SHELL_INTEGRATION_DIR\"} \"$SHELL\" -l'", "command: " + JSON.stringify(calls));
 });
 check("a tool in @tools with a command, id or label that is not plain gives no menu item", () => {
   const bad = ["a=$(id)=Aaa", "b=a;b=Bbb", "c=../x=Ccc", "d=x y=Ddd", "e=ok=$(id)", "f=ok=Fff`x`", "claude=ok=Claude2", "G=ok=Ggg", "h=ok=Hhh=extra", "i=1x=Iii", "j=" + "x".repeat(25) + "=Jjj"];
@@ -1233,7 +1233,7 @@ const cfgData = (...parts) => ctx.__setData("workspaces", JSON.stringify([{
   tabs: [tab(1, "[b-one] t", { id: B(5), focused: true })], agents: [agent("b-one", B(5), "idle", "claude")], prs: [],
 }]));
 const cfgLabels = () => [...new Set(withText((t) => /^(Claude|Codex|OpenCode|Grok|Gemini CLI|Project) · /.test(t)).map((n) => n.props.text))];
-const editorCommand = (rel) => "\"$SHELL\" -lic 'sh -c \"${EDITOR:-vi} \\\"\\$1\\\"\" sh \"$HOME/" + rel + "\"; exec \"$SHELL\" -l'";
+const editorCommand = (rel) => "\"$SHELL\" -lic 'sh -c \"${EDITOR:-vi} \\\"\\$1\\\"\" sh \"$HOME/" + rel + "\"; exec env ${ZDOTDIR:+\"CMUX_ZSH_ZDOTDIR=$ZDOTDIR\"} ${CMUX_SHELL_INTEGRATION_DIR:+\"ZDOTDIR=$CMUX_SHELL_INTEGRATION_DIR\"} \"$SHELL\" -l'";
 check("with no @cfg and no @proj there is no Open config menu", () => {
   cfgData();
   must(withText((t) => t === "Open Config").length === 0, "an Open config menu shows with no file");
