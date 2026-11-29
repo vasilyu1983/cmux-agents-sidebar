@@ -1337,5 +1337,38 @@ check("the message box in the details types into an idle session, and a pin keys
   ctx.__setData("workspaces", JSON.stringify(workspaces));
 });
 
+check("Antigravity watcher state overrides stale cmux working status, shows title/model/next, and launch passes working_directory", () => {
+  const SID = "f3f31ab0-7400-4812-ae0f-fbca884a50fc";
+  ctx.__setData("workspaces", JSON.stringify([
+    {
+      id: "ws-cosmic", title: "cosmic", directory: "/Users/test/Projects/cosmic", color: "#336699", selected: true, unread: 0,
+      description: ["~/Projects/cosmic", "@home: /Users/test", "@limits: agy,5h,13,22:00,1795994801",
+        B(1) + ": Neon 4 medium · state idle · tool agy · ctx 22% · tok 220000 · next you check the diff · title Cosmic Audit · sess " + SID].join(" | "),
+      tabs: [tab(1, "Terminal", { id: B(1) })],
+      agents: [agent("antigravity", B(1), "working", "antigravity")], prs: [],
+    },
+    {
+      id: "ws-aeo", title: "aeo-platform", directory: "/Users/test/Projects/aeo", color: "#34C759", selected: false, unread: 0,
+      description: "~/Projects/aeo",
+      tabs: [], agents: [], prs: [],
+    },
+  ]));
+  const texts = reachable().map((n) => n.props?.text).filter(Boolean);
+  must(texts.includes("Cosmic Audit"), "generic Terminal title was not replaced by sessTitle: " + texts.join(" | "));
+  must(texts.includes("1 idle") && !texts.includes("1 working"), "stale cmux working status was not overridden by state idle: " + texts.join(" | "));
+  must(texts.includes("→ you"), "your-turn pill missing for idle Antigravity session");
+  must(texts.includes("Neon"), "model column missing for Antigravity session");
+  const before = cmuxCalls().length;
+  const agyButtons = withText((t) => t === "New Antigravity");
+  must(agyButtons.length >= 2, "expected New Antigravity on both workspaces, got " + agyButtons.length);
+  tap(agyButtons[1]);
+  const calls = cmuxCalls().slice(before);
+  must(calls.length === 1 && calls[0].method === "surface.create"
+    && calls[0].params.workspace_id === "ws-aeo"
+    && calls[0].params.working_directory === "/Users/test/Projects/aeo",
+    "launch did not pass target workspace working_directory: " + JSON.stringify(calls));
+  ctx.__setData("workspaces", JSON.stringify(workspaces));
+});
+
 console.log(failed === 0 ? "\nOK: all checks passed (runtime: " + path.basename(path.dirname(runtimePath)) + ")" : "\nFAILED: " + failed + " check(s)");
 process.exit(failed === 0 ? 0 : 1);

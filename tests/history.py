@@ -586,6 +586,38 @@ git("init", "-q", "local")
 check("an ended tab is safe to close only when its folder is gone or clean and pushed",
       [watcher.close_safe(os.path.join(git_box, d)) for d in ("clean", "gone", "ahead", "dirty", "local")] == [True, True, False, False, False]
       and watcher.close_safe("") is False)
+# Antigravity session reader: screen cancel line, model label, SQLite summaries + subagents, JSONL transcript, hive_agent.
+check("esc to cancel at the bottom of the screen reads as working",
+      watcher.screen_state("done\nesc to cancel   auto · Gemini 4 Neon") == "working")
+agy_box = tempfile.mkdtemp()
+agy_cid = "f3f31ab0-7400-4812-ae0f-fbca884a50fc"
+agy_kid = "11111111-2222-3333-4444-555555555555"
+import sqlite3 as _sqlite3
+con = _sqlite3.connect(os.path.join(agy_box, "conversation_summaries.db"))
+con.execute("CREATE TABLE conversation_summaries (conversation_id text, title text, status text, not_fully_idle numeric, workspace_uris text, last_modified_time text, parent_conversation_id text)")
+con.execute("INSERT INTO conversation_summaries VALUES (?, ?, ?, ?, ?, ?, ?)",
+            (agy_cid, "Cosmic Audit", "CASCADE_RUN_STATUS_IDLE", 0, '["file:///Users/me/Projects/cosmic"]', "2026-11-29 19:50:00+00:00", ""))
+con.execute("INSERT INTO conversation_summaries VALUES (?, ?, ?, ?, ?, ?, ?)",
+            (agy_kid, "Crawl pages", "CASCADE_RUN_STATUS_RUNNING", 1, '[]', "2026-11-29 19:50:01+00:00", agy_cid))
+con.commit()
+con.close()
+tr_dir = os.path.join(agy_box, "brain", agy_cid, ".system_generated", "logs")
+os.makedirs(tr_dir, exist_ok=True)
+with open(os.path.join(tr_dir, "transcript.jsonl"), "w") as fh:
+    fh.write('{"type":"USER_INPUT","content":"<USER_REQUEST>\\ncheck cosmic seo\\n</USER_REQUEST>"}\n'
+             '{"type":"PLANNER_RESPONSE","model":"gemini-4-neon-medium","input_tokens":2000,"cache_read_tokens":218000,"content":"Done.\\n\\nNext: you push the branch."}\n')
+sums = watcher.agy_summaries([agy_cid], root=agy_box)
+tr = watcher.agy_transcript(agy_cid, root=agy_box)
+check("Antigravity summaries read title, idle state, folder and running subagents",
+      sums[agy_cid]["title"] == "Cosmic Audit" and not sums[agy_cid]["running"]
+      and sums[agy_cid]["folder"] == "/Users/me/Projects/cosmic" and sums[agy_cid]["subs"] == [1, 1, ["Crawl pages"]])
+check("Antigravity transcript reads model, tokens, context %, prompt and Next line",
+      tr["model"] == "Neon 4 medium" and tr["tok"] == 220000 and tr["ctx"] == 22
+      and tr["prompt"] == "check cosmic seo" and tr["next"] == "you push the branch.")
+check("Antigravity hive_agent keeps tool agy and never takes state as the model",
+      watcher.hive_agent(["state idle", "tool agy", "Neon 4 medium", "ctx 22%"]) == {"k": "agy", "m": "Neon 4 medium", "x": 22})
+check("Antigravity slug matches derived name format",
+      watcher.agy_slug("/Users/me/Projects/cosmic", agy_cid) == "cosmic-f3")
 os.environ["HOME"] = box
 
 print("OK: all history checks passed" if not failed else f"FAILED: {failed} check(s)")

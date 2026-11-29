@@ -31,11 +31,13 @@ import glob
 import json
 import os
 import re
+import sqlite3
 import subprocess
 import sys
 import tempfile
 import time
 import tomllib
+import urllib.parse
 
 DERIVED_NAME = r"[a-z0-9]+-[0-9a-f]{2}"
 QUIET_SECONDS = 20 * 60
@@ -95,8 +97,9 @@ SCREEN_LINES = 30
 # The working line and a menu are tested in the last lines with text only: the live part of the interface sits at
 # the bottom, and a line further up is output of an earlier turn that can quote the same words.
 SCREEN_LIVE = 12
-# Fixed interface lines only; no screen text is kept or shown. Codex prints "• Working (12s • esc to interrupt)".
-SCREEN_WORKING = re.compile(r"\besc to interrupt\b", re.I)
+# Fixed interface lines only; no screen text is kept or shown. Codex prints "• Working (12s • esc to interrupt)",
+# Antigravity prints "esc to cancel".
+SCREEN_WORKING = re.compile(r"\besc to (?:interrupt|cancel)\b", re.I)
 # A permission or option menu: a first option line ("› 1. Yes, proceed") and a line that offers to allow.
 SCREEN_MENU = re.compile(r"^\s*(❯|›|>)?\s*1\.\s")
 SCREEN_ALLOW = re.compile(r"\b(yes|allow|approve)\b", re.I)
@@ -859,13 +862,13 @@ def ended_part(key, sid, title, folder, home, last="", brief=""):
     "gone": the last folder was deleted. "safe": closing the tab loses no work (close_safe).
     A part that could break the description is left out."""
     title = re.sub(r"\s*[|·]\s*", " - ", title)
-    fields = ["ended"] + ([f"sess {sid}"] if sid else []) + ([f"title {title}"] if title else [])
-    fields += path_fields([("dir", folder), ("home", home), ("last", last if last != folder else ""), ("brief", brief)])
+    fields = ["ended"] + ([f"sess {sid}"] if sid else []) + (["tool agy"] if home == "agy" else []) + ([f"title {title}"] if title else [])
+    fields += path_fields([("dir", folder), ("home", "" if home == "agy" else home), ("last", last if last != folder else ""), ("brief", brief)])
     if last.startswith("/") and not os.path.isdir(last):
         fields.append("gone")
     if sid and close_safe(last or folder):
         fields.append("safe")
-    named = [name for folder_, name in homes("claude", "~/.claude") if home and folder_ == home and name]
+    named = [name for folder_, name in homes("claude", "~/.claude") if home and home != "agy" and folder_ == home and name]
     return f"{key}: " + " · ".join(fields + [f"acct {named[0]}"] if named else fields)
 
 
@@ -975,7 +978,9 @@ def hive_agent(fields):
             agent["q"] = int(field[5:])
         elif re.fullmatch(r"silent \d{1,4}", field):
             agent["sa"] = int(field[7:])
-        elif not field.startswith(("cold ", "waits ", "comp ", "next ", "ahead ", "wrong ", "prompt ", "title ", "screen ", "tok ",
+        elif re.fullmatch(r"tool [a-z][a-z0-9-]{0,11}", field):
+            agent["k"] = field[5:]
+        elif not field.startswith(("cold ", "waits ", "comp ", "next ", "ahead ", "wrong ", "prompt ", "title ", "screen ", "state ", "tool ", "tok ",
                                    "err ", "loop ", "overlap ", "silent ", "profile ", "sess ", "brief ", "last ", "dir ", "home ")) \
                 and field not in ("dup", "ended", "gone", "safe") and "m" not in agent:
             agent["m"] = field
@@ -1702,6 +1707,228 @@ def warn_limits(items):
 
 
 AGY_WINDOWS = ("5h", "week", "cg5h", "cgwk", "argon")
+AGY_ROOT = os.path.expanduser("~/.gemini/antigravity-cli")
+
+
+def agy_presence(root=None):
+    """pid -> conversation_id for each live Antigravity CLI process that holds a lock in presence/."""
+    presence = os.path.join(root or AGY_ROOT, "presence")
+    if not os.path.isdir(presence):
+        return {}
+    try:
+        out = subprocess.run(["lsof", "-F", "pn", "+D", presence], capture_output=True, text=True, timeout=5).stdout
+    except (OSError, subprocess.TimeoutExpired):
+        return {}
+    found, pid = {}, None
+    for line in out.splitlines():
+        if line.startswith("p") and line[1:].isdigit():
+            pid = int(line[1:])
+        elif line.startswith("n") and pid is not None and line.endswith(".lock"):
+            cid = os.path.basename(line[1:])[:-5]
+            if re.fullmatch(SESSION_ID, cid):
+                found[pid] = cid
+    return found
+
+
+def agy_model_label(raw):
+    """Short model label for the panel from an Antigravity model id (first word shows in the model column)."""
+    if not raw:
+        return ""
+    s = str(raw).strip()
+    m = re.fullmatch(r"gemini-([0-9.]+)-([a-z]+)(?:-([a-z]+))?", s)
+    if m:
+        ver, fam, eff = m.groups()
+        return f"{fam.capitalize()} {ver}" + (f" {eff}" if eff else "")
+    m = re.fullmatch(r"gemini-pro-orchestrator(?:-([a-z]+))?", s)
+    if m:
+        return "Orchestrator" + (f" {m.group(1)}" if m.group(1) else "")
+    m = re.fullmatch(r"claude-([a-z]+)-(\d+)-(\d+)(?:-([a-z]+))?", s)
+    if m:
+        fam, maj, mn, eff = m.groups()
+        return f"{fam.capitalize()} {maj}.{mn}" + (f" {eff}" if eff else "")
+    if s.startswith("gpt-oss"):
+        parts = s.split("-")
+        return "GPT-OSS" + (f" {parts[-1]}" if len(parts) > 2 else "")
+    return clean(s, 30)
+
+
+def agy_model_window(raw):
+    """Context window in tokens for an Antigravity model id."""
+    s = str(raw or "")
+    if s.startswith("gpt-oss"):
+        return 128_000
+    return 1_000_000
+
+
+def agy_summaries(cids, root=None):
+    """cid -> {title, running, folder, modified, subs} from conversation_summaries.db (opened read-only)."""
+    cids = [c for c in set(cids) if re.fullmatch(SESSION_ID, c)]
+    db = os.path.join(root or AGY_ROOT, "conversation_summaries.db")
+    if not cids or not os.path.isfile(db):
+        return {}
+    found = {}
+    try:
+        con = sqlite3.connect(f"file:{urllib.parse.quote(db)}?mode=ro", uri=True, timeout=2)
+    except sqlite3.Error as err:
+        print(f"label-tabs: agy db not opened: {err}", file=sys.stderr)
+        return {}
+    try:
+        marks = ",".join("?" for _ in cids)
+        rows = con.execute(
+            f"SELECT conversation_id, title, status, not_fully_idle, workspace_uris, last_modified_time "
+            f"FROM conversation_summaries WHERE conversation_id IN ({marks})", cids).fetchall()
+        for cid, title, status, nfi, uris, mod in rows:
+            folder = ""
+            try:
+                parsed = json.loads(uris or "[]")
+                if isinstance(parsed, list):
+                    for u in parsed:
+                        if isinstance(u, str) and u.startswith("file://"):
+                            folder = urllib.parse.unquote(u[7:])
+                            break
+            except ValueError:
+                pass
+            found[cid] = {
+                "title": clean(" ".join(str(title or "").split()), 48),
+                "running": status == "CASCADE_RUN_STATUS_RUNNING" or bool(nfi),
+                "folder": folder,
+                "modified": str(mod or ""),
+                "subs": [0, 0, []],
+            }
+        kids = con.execute(
+            f"SELECT parent_conversation_id, status, not_fully_idle, title "
+            f"FROM conversation_summaries WHERE parent_conversation_id IN ({marks})", cids).fetchall()
+        for parent, status, nfi, title in kids:
+            if parent not in found:
+                continue
+            sub = found[parent]["subs"]
+            sub[1] += 1
+            if status == "CASCADE_RUN_STATUS_RUNNING" or bool(nfi):
+                sub[0] += 1
+                label = clean(" ".join(str(title or "").split()), 28)
+                if label and len(sub[2]) < 3:
+                    sub[2].append(label)
+    except sqlite3.Error as err:
+        print(f"label-tabs: agy db query failed: {err}", file=sys.stderr)
+    finally:
+        con.close()
+    return found
+
+
+def agy_transcript(cid, root=None):
+    """{model, tok, ctx, prompt, next, last_at} from the tail of an Antigravity conversation transcript.jsonl."""
+    path = os.path.join(root or AGY_ROOT, "brain", cid, ".system_generated", "logs", "transcript.jsonl")
+    info = {"model": "", "tok": 0, "ctx": None, "prompt": "", "next": "", "last_at": 0.0}
+    try:
+        size = os.path.getsize(path)
+        info["last_at"] = os.path.getmtime(path)
+        with open(path, "rb") as fh:
+            if size > CODEX_TAIL:
+                fh.seek(size - CODEX_TAIL)
+                fh.readline()
+            raw = fh.read()
+    except OSError:
+        return info
+    raw_model = ""
+    for line in raw.splitlines():
+        if not line.strip():
+            continue
+        try:
+            rec = json.loads(line)
+        except ValueError:
+            continue
+        kind = rec.get("type")
+        if kind == "USER_INPUT":
+            text = str(rec.get("content") or "")
+            text = re.sub(r"<(?:ADDITIONAL_METADATA|USER_SETTINGS_CHANGE)>.*?</(?:ADDITIONAL_METADATA|USER_SETTINGS_CHANGE)>", "", text, flags=re.S)
+            text = re.sub(r"</?USER_REQUEST>", "", text)
+            asked = " ".join(text.split())
+            if asked and not asked.startswith("<"):
+                info["next"] = ""
+                prompt = clean(asked, 61)
+                if len(prompt) > 60:
+                    prompt = prompt[:59].rstrip() + "…"
+                info["prompt"] = prompt
+        elif kind == "PLANNER_RESPONSE":
+            if rec.get("model"):
+                raw_model = str(rec["model"])
+                info["model"] = agy_model_label(raw_model)
+            inp = rec.get("input_tokens")
+            cached = rec.get("cache_read_tokens") or 0
+            if isinstance(inp, int) and not isinstance(inp, bool) and inp > 0:
+                used = inp + (cached if isinstance(cached, int) and not isinstance(cached, bool) else 0)
+                if 0 < used < 10_000_000:
+                    info["tok"] = used
+                    win = agy_model_window(raw_model)
+                    info["ctx"] = min(100, round(used * 100 / win))
+            text = rec.get("content")
+            if isinstance(text, str) and text.strip():
+                lines = NEXT_LINE.findall(text)
+                info["next"] = clean(re.sub(r"[`*_]", "", lines[-1]), 70) if lines else ""
+    return info
+
+
+def agy_slug(folder, cid):
+    """Derived tab name "<folder>-<2hex>" matching DERIVED_NAME for an Antigravity conversation."""
+    base = re.sub(r"[^a-z0-9]+", "", os.path.basename(folder.rstrip("/")).lower())[:10] if folder else ""
+    return f"{base or 'agy'}-{cid[:2].lower()}"
+
+
+def agy_marks(agy_pids, by_id, states, claude_keys, root=None):
+    """Collects live Antigravity CLI sessions bound by presence/<cid>.lock.
+    Returns list of (key, cid, name, waits, stalled, fields, status, since, folder, title)."""
+    candidates = {key: pid for key, pid in agy_pids.items() if key not in claude_keys and key in by_id and by_id[key][2]}
+    if not candidates:
+        return []
+    locks = agy_presence(root)
+    bound = {key: locks[pid] for key, pid in candidates.items() if pid in locks}
+    if not bound:
+        return []
+    summaries = agy_summaries(bound.values(), root)
+    now = time.time()
+    out = []
+    for key, cid in sorted(bound.items()):
+        info = summaries.get(cid, {})
+        tr = agy_transcript(cid, root)
+        folder = info.get("folder") or ""
+        title = info.get("title") or ""
+        name = agy_slug(folder, cid)
+        screen = states.get(key)
+        if screen == "asks":
+            status, waits = "needs_input", "permission prompt"
+        elif info.get("running") or screen == "working":
+            status, waits = "working", ""
+        else:
+            status, waits = "idle", ""
+        last_at = tr["last_at"]
+        stalled = status == "working" and last_at > 0 and now - last_at >= QUIET_SECONDS
+        fields = []
+        if tr["model"]:
+            fields.append(tr["model"])
+        fields.append(f"state {status}")
+        fields.append("tool agy")
+        if tr["ctx"] is not None:
+            fields.append(f"ctx {tr['ctx']}%")
+        if tr["tok"]:
+            fields.append(f"tok {tr['tok']}")
+        sub_run, sub_total, sub_names = info.get("subs", [0, 0, []])
+        if sub_total > 0:
+            fields.append(f"sub {sub_run}/{sub_total}" + (f": {'; '.join(sub_names)}" if sub_names else ""))
+        if folder and os.path.isdir(folder):
+            _branch, ahead = git_marks(folder)
+            if ahead > 0:
+                fields.append(f"ahead {ahead}")
+        if tr["next"]:
+            fields.append(f"next {tr['next']}")
+        if tr["prompt"]:
+            fields.append(f"prompt {tr['prompt']}")
+        if title:
+            fields.append(f"title {title}")
+        if waits:
+            fields.append(f"waits {waits}")
+        fields.append(f"sess {cid}")
+        out.append((key, cid, name, waits, stalled, fields, status, last_at or now, folder, title))
+    return out
 
 
 def agy_limits():
@@ -1896,6 +2123,7 @@ def main():
     past = []  # (surface id, session id, name, state, fields) per live Claude Code session, for the history
     board_runs = False
     screen_keys = set()  # surface ids of tabs that run a tool of SCREEN_TOOLS
+    agy_pids = {}  # surface id -> pid of a live agy process
     codex_tabs = {}  # Codex folder -> surface ids of the tabs that run Codex with it (a wrapper and its program share one)
     tab_profiles = {}  # surface id -> the start profile of the tool in that tab ("sandbox")
     for line in run(["ps", "eww", "-ax", "-o", "pid=,tty=,command="]).stdout.splitlines():
@@ -1912,6 +2140,8 @@ def main():
         programs = [os.path.basename(word) for word in command.split(" ", 2)[:2]]
         if any(program == tool or program.startswith(tool + "-") for program in programs for tool in SCREEN_TOOLS):
             screen_keys.add(key)
+        if programs[0] == "agy":
+            agy_pids[key] = pid
         if any(program == "codex" or program.startswith("codex-") for program in programs):
             # The Codex folder of the tab: its CODEX_HOME, else the usual folder.
             named = CODEX_ENV.search(line)
@@ -1944,10 +2174,28 @@ def main():
         return
     # A tab with a Claude Code session has the session's state; a tab outside a workspace has no description.
     states = screen_marks({key for key in screen_keys - set(labels) if key in by_id and by_id[key][2]}, by_id)
+    agy_live = agy_marks(agy_pids, by_id, states, set(labels))
+    agy_keys = set()
+    for key, cid, name, waits, stalled, fields, status, since, folder, title in agy_live:
+        agy_keys.add(key)
+        if folder:
+            FOLDERS[cid] = folder
+        SESSION_HOMES[cid] = "agy"
+        if title:
+            SESSION_TITLES[cid] = title
+        live.append((key, name, waits, stalled, fields, status, since))
+        past.append((key, cid, name, status, fields))
+        models.setdefault(by_id[key][2], []).append(f"{key}: " + " · ".join(fields))
+        labels[key] = f"[{name} !]" if waits else f"[{name} ?]" if stalled else f"[{name}]"
+        if waits:
+            waiting.setdefault(by_id[key][2], []).append(f"{name} {waits}")
     codex = codex_marks(codex_tabs, set(labels))
     # One part per tab: the panel keeps only the last part of one name.
-    for key in sorted(set(states) | {key for key in codex if key in by_id and by_id[key][2]}):
-        fields = ([f"screen {states[key]}"] if key in states else []) + codex.get(key, []) + (
+    for key in sorted((set(states) - agy_keys) | {key for key in codex if key in by_id and by_id[key][2]}):
+        screen_fields = [f"screen {states[key]}"] if key in states else []
+        if key in agy_pids and key in states:
+            screen_fields.append(f"state {SCREEN_HIVE[states[key]]}")
+        fields = screen_fields + codex.get(key, []) + (
             [f"profile {tab_profiles[key]}"] if key in tab_profiles else [])
         models.setdefault(by_id[key][2], []).append(f"{key}: " + " · ".join(fields))
     # A tab whose session has gone: one part with its session id, title, folder and account, for the panel.

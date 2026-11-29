@@ -234,6 +234,16 @@ function sessionsOf(w) {
         const m = /^screen (working|asks|idle)$/.exec(f);
         if (m) s.screen = m[1];
       }
+      else if (f.startsWith("state ")) {
+        // "state idle": authoritative state from the watcher (e.g. Antigravity DB), overriding stale cmux status.
+        const m = /^state (working|idle|needs_input)$/.exec(f);
+        if (m) s.state = m[1];
+      }
+      else if (f.startsWith("tool ")) {
+        // "tool agy": identifies the tool for resume commands and display when cmux kind is generic.
+        const m = /^tool ([a-z][a-z0-9-]{0,11})$/.exec(f);
+        if (m) s.tool = m[1];
+      }
       else if (f.startsWith("acct ")) {
         // "acct work": the account of the session, a short name from your account list. Another form is left out.
         const m = /^acct ([a-z0-9-]{1,16})$/.exec(f);
@@ -268,11 +278,13 @@ function sessionsOf(w) {
   }
   return models;
 }
-// The command that resumes an ended Claude Code session in its folder and with its account folder.
+// The command that resumes an ended Claude Code or Antigravity session in its folder and with its account folder.
 const shq = (x) => (/^[\w~/.+-]+$/.test(x) ? x : "'" + x.replace(/'/g, "'\\''") + "'");
 const resumeOf = (s) => (!(s.ended && s.sid) ? ""
-  : (s.dir ? "cd " + shq(s.dir) + " && " : "") + (s.home && s.home !== "~/.claude" ? "CLAUDE_CONFIG_DIR=" + shq(s.home) + " " : "")
-    + "claude --resume " + s.sid);
+  : s.tool === "agy"
+    ? (s.dir ? "cd " + shq(s.dir) + " && " : "") + "agy --resume " + s.sid
+    : (s.dir ? "cd " + shq(s.dir) + " && " : "") + (s.home && s.home !== "~/.claude" ? "CLAUDE_CONFIG_DIR=" + shq(s.home) + " " : "")
+      + "claude --resume " + s.sid);
 // The tabs whose session has gone and that cmux lists no agent for: the watcher still names them ("ended"), so each
 // gets a row of its own, with the folder that the watcher kept.
 const endedTabs = (w, models) => (w.tabs ?? []).filter((t) => models[String(t.id ?? "").toUpperCase()]?.ended
@@ -305,12 +317,13 @@ const runningKids = (a, sess) => ((a.children ?? []).length > 0 ? a.children.fil
 // the cmux state by one watcher pass) always asks.
 const onAgents = (a, sess) => a.status === "needs_input" && sess.screen !== "asks"
   && sess.wait === "input" && runningKids(a, sess) > 0;
-// The state a row shows. A cmux "working" or "needs_input" wins, and an ended record stays ended (older
-// records of a tab share its session fields). A session on its agents shows idle: its turn ended.
-// Otherwise "screen asks" / "screen working" from the watcher counts.
+// The state a row shows. An authoritative watcher state (sess.state, e.g. Antigravity DB) wins while the session is
+// live; otherwise a cmux "working" or "needs_input" wins, and an ended record stays ended. A session on its agents
+// shows idle: its turn ended. Otherwise "screen asks" / "screen working" from the watcher counts.
 const lookOf = (a, sess) =>
   onAgents(a, sess) ? "idle"
     : sess.ended && a.status !== "working" && a.status !== "needs_input" ? "ended"
+    : a.status !== "ended" && sess.state ? sess.state
     : a.status === "working" || a.status === "needs_input" || a.status === "ended" ? a.status
     : sess.screen === "asks" ? "needs_input" : sess.screen === "working" ? "working" : a.status;
 // A session whose next step is the reader's has the orange of "needs you", as its pill and its chip. Only a session
@@ -571,7 +584,7 @@ const view = computed(() => {
         // when its turn ended and the tab is unread, "quiet 20m+" when it stalled. "from screen": the state comes
         // from the terminal screen. A plain working row shows no state word: its dot says it.
         // A session on its agents shows idle and asks nothing.
-        state: [sess.look === "needs_input" && a.status === "needs_input" ? "asked"
+        state: [sess.look === "needs_input" && (a.status === "needs_input" || sess.state === "needs_input") ? "asked"
           : sess.look === "needs_input" ? "asked · from screen"
           : sess.done ? "finished · not seen" : "", stalled ? "quiet 20m+" : ""].filter(Boolean).join(" · "),
         sessName: sessionName(tabTitle) ?? "",
@@ -591,11 +604,11 @@ const view = computed(() => {
         // After the pills, a bare "next" label when the text of the line is the next step and not the request.
         // A row with a "+N" pill has no room for the label.
         rawPills: pillsOf(a, sess, w),
-        nextl: a.status !== "needs_input" && sess.look !== "working" && Boolean(sess.next),
+        nextl: sess.look !== "needs_input" && sess.look !== "working" && Boolean(sess.next),
         // The second line: why it waits ("agents running" for a session on its agents); else what comes next for a
         // session that does not work; else "agents running" for an idle one whose subagents run; else the request.
         line2: earlier ? (runs.length > 1 ? runs.length + " earlier runs in this tab" : "earlier run in this tab")
-          : (agentsWait && "agents running") || (a.status === "needs_input" && sess.wait) || (sess.look !== "working" && sess.next)
+          : (agentsWait && "agents running") || (sess.look === "needs_input" && sess.wait) || (sess.look !== "working" && sess.next)
             || (sess.look === "idle" && runningKids(a, sess) > 0 && "agents running") || "",
         // The end of the second line, in three columns: the model (the tool when no model is known), the context
         // share (yellow from 50%; from 80% it is a red pill, not a column value) and the cost.
@@ -614,7 +627,7 @@ const view = computed(() => {
         // A message box in the details: only for a live session of a tool that takes typed text (sendCommand).
         canSend: Boolean(commandsOf(a).send) && !sess.ended && a.status !== "ended",
         // Why the session waits, and its context share when that is 80% or more (the row shows it in red).
-        wait: agentsWait ? "agents running" : a.status === "needs_input" ? sess.wait ?? "" : "",
+        wait: agentsWait ? "agents running" : sess.look === "needs_input" ? sess.wait ?? "" : "",
         // The menu of the row is built with it, so the key also carries the files of "Open config".
         key: "a:" + w.id + ":" + a.id + ":" + cfgKey(w.id),
         kind: "agent",
@@ -1094,17 +1107,18 @@ const counts = computed(() => {
   const all = data.workspaces() ?? [];
   const c = { working: 0, needs_input: 0, idle: 0, ended: 0 };
   for (const w of all) {
-    // The ended runs of one tab count as one, as they share one row.
-    const folded = new Set();
+    // One live agent per tab (matching onePerTab in the list), and ended runs of one tab count as one.
     const models = sessionsOf(w);
-    for (const a of w.agents ?? []) {
-      if (a.status === "ended") {
-        if (folded.has(a.panelId)) continue;
-        folded.add(a.panelId);
-      }
-      // A session on its agents counts as idle, as its row shows it: it does not need you.
-      const status = a.status === "needs_input" && onAgents(a, sessFields(models, tabOf(w, a))) ? "idle" : a.status;
+    for (const { a, tab } of onePerTab(w)) {
+      const sess = sessFields(models, tab);
+      const status = sess.state ? sess.state : onAgents(a, sess) ? "idle" : a.status;
       if (c[status] !== undefined) c[status] += 1;
+    }
+    const folded = new Set();
+    for (const a of w.agents ?? []) {
+      if (a.status !== "ended" || folded.has(a.panelId)) continue;
+      folded.add(a.panelId);
+      c.ended += 1;
     }
   }
   return c;
@@ -1206,10 +1220,36 @@ function jump(row) {
   else cmux("workspace.select", { workspace_id: row.wsId });
 }
 
+// Target folder of a workspace, for surface.create so a tab opened from another workspace's menu starts in that
+// workspace's folder rather than inheriting the currently focused tab's folder.
+function wsDir(wsId) {
+  const all = data.workspaces() ?? [];
+  const w = all.find((x) => x.id === wsId);
+  if (!w) return "";
+  let home = "";
+  for (const x of all) {
+    const found = /(?:^| \| )@home: (\/Users\/[A-Za-z0-9._-]{1,64})(?: \| |$)/.exec(descOf(x));
+    if (found) { home = found[1]; break; }
+  }
+  const head = descHead(w);
+  const cands = [
+    head.startsWith("~/") && home ? home + head.slice(1) : head.startsWith("/") ? head : "",
+    w.directory ?? "",
+    ...(w.tabs ?? []).map((t) => t.directory ?? ""),
+    ...(w.agents ?? []).map((a) => a.directory ?? ""),
+  ];
+  for (const c of cands) {
+    const s = String(c ?? "").trim();
+    if (/^\/[A-Za-z0-9._\/ -]{1,300}$/.test(s) && !/(?:^|\/)\.\.(?:\/|$)/.test(s)) return s;
+  }
+  return "";
+}
 // Opens a new terminal tab in a workspace and focuses it. "surface.create" with these parameters comes from another
 // published panel and is not checked here yet. Nothing is typed into the tab: the panel does not reliably learn its id.
 function newTab(wsId) {
-  if (wsId) cmux("surface.create", { workspace_id: wsId, focus: true });
+  if (!wsId) return;
+  const dir = wsDir(wsId);
+  cmux("surface.create", dir ? { workspace_id: wsId, focus: true, working_directory: dir } : { workspace_id: wsId, focus: true });
 }
 // The shell that stays in a tab when its command ends. A plain "exec $SHELL -l" loads your profile files again but not
 // the cmux shell setup, so a "claude" typed there could start without cmux's hooks and get no row in this panel (seen
@@ -1228,7 +1268,8 @@ function launch(wsId, item, profile) {
   if (!wsId || !(extra ? EXTRA_ID.test(item.tool) && !TOOLS[item.tool] && EXTRA_CMD.test(item.cmd) : STARTS.includes(item.tool)) || !/^[a-z0-9-]{0,16}$/.test(who)) return;
   if (profile !== undefined && !(LAUNCH.includes(item.tool) && PROFILE.test(profile) && (item.profiles ?? []).includes(profile))) return;
   const run = extra ? item.cmd : PLAIN[item.tool] ?? (profile ? "AGENT_PROFILE=" + profile + " " : "") + (who ? "AGENT_ACCOUNT=" + who + " " : "") + '"$HOME/.config/cmux/scripts/agent-run.sh" ' + item.tool;
-  cmux("surface.create", { workspace_id: wsId, focus: true, initial_command: '"$SHELL" -lic \'' + run + '; ' + STAY_SHELL + '\'' });
+  const dir = wsDir(wsId);
+  cmux("surface.create", { workspace_id: wsId, focus: true, ...(dir ? { working_directory: dir } : {}), initial_command: '"$SHELL" -lic \'' + run + '; ' + STAY_SHELL + '\'' });
 }
 
 // A plain toggle of the control row: dim when off, primary on a light fill when on. At least 24 pt tall.
@@ -1764,11 +1805,10 @@ const titleParts = (entry) => {
   const ask = entry().sessTitle;
   const bare = /^\[[^\]]+\]$/.exec(t);
   if (bare) return { name: t, rest: ask };
-  if (!m) return { name: t, rest: "" };
-  const tool = [a.name, a.kind, "Claude Code"].some((x) => x && String(x).toLowerCase() === m[2].toLowerCase());
-  // A title that the shell left ("user@host: folder", or the start command "VAR=value tool") says nothing about the work.
-  const shell = /^(?:[\w.-]+@[\w.-]+|[A-Z_][A-Z0-9_]*=\S)/.test(m[2]);
-  return { name: m[1], rest: tool || shell ? ask : m[2] };
+  const isGeneric = (s) => [a.name, a.kind, "Claude Code", "Terminal", "agy", "antigravity"].some((x) => x && String(x).toLowerCase() === s.toLowerCase())
+    || /^(?:[\w.-]+@[\w.-]+|[A-Z_][A-Z0-9_]*=\S)/.test(s);
+  if (!m) return { name: ask && isGeneric(t) ? ask : t, rest: "" };
+  return { name: m[1], rest: isGeneric(m[2]) ? ask : m[2] };
 };
 // The first line of a row: dot, name, unread mark, then subagents, time and the detail mark. An old settled row
 // shows its name dim.
