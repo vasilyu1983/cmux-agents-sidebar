@@ -552,6 +552,13 @@ check("an ended label is read back as the same name", watcher.ENDED_SOURCE.match
 check("the panel part of an ended tab has its session, title and folders, and no separator of the description",
       watcher.ended_part("S2", SID_B, "Docs | cleanup", "/src/app", "/x/.claude-work")
       == f"S2: ended · sess {SID_B} · title Docs - cleanup · dir /src/app · home /x/.claude-work")
+# The tab moved into a lane clone (/src/app) that was later deleted; "claude --resume" finds the session only from
+# the folder it started in, which the transcript records.
+os.makedirs(os.path.join(ended_home, ".claude", "projects", "-src"), exist_ok=True)
+with open(os.path.join(ended_home, ".claude", "projects", "-src", f"{SID_B}.jsonl"), "w") as fh:
+    fh.write('{"type":"summary"}\n{"type":"user","cwd":"/src","sessionId":"x"}\n{"type":"user","cwd":"/src/app"}\n')
+check("the resume folder and Claude Code folder come from the transcript, where the session started",
+      watcher.ended_tabs(tabs, set(), []).get("S2") == ("api-7a", SID_B, "Docs cleanup", "/src", os.path.join(ended_home, ".claude")))
 os.environ["HOME"] = box
 
 print("OK: all history checks passed" if not failed else f"FAILED: {failed} check(s)")

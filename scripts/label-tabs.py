@@ -731,9 +731,10 @@ def ended_tabs(by_id, busy, past):
             found[key] = (name, "", "", "", "")
             continue
         saved = sessions.get(sid) if isinstance(sessions.get(sid), dict) else {}
-        folder = folder or str(saved.get("cwd") or "")
         env = ((saved.get("launchCommand") or {}).get("environment") or {}) if isinstance(saved.get("launchCommand"), dict) else {}
-        home = home or str(env.get("CLAUDE_CONFIG_DIR") or "") or transcript_home(sid)
+        t_home, t_folder = transcript_place(sid)
+        folder = t_folder or folder or str(saved.get("cwd") or "")
+        home = t_home or home or str(env.get("CLAUDE_CONFIG_DIR") or "")
         found[key] = (name, sid, seen_title(sid), folder, home)
     try:
         fd = os.open(TABS_FILE + ".tmp", os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
@@ -745,12 +746,21 @@ def ended_tabs(by_id, busy, past):
     return found
 
 
-def transcript_home(sid):
-    """The Claude Code folder (of any listed account) that holds the transcript of a session, or ""."""
+def transcript_place(sid):
+    """(Claude Code folder, start folder) of a session's transcript, or ("", ""). "claude --resume" finds a session
+    only from the folder it started in, which can differ from the folder the tab was in last (a lane clone)."""
     for home, _account in homes("claude", "~/.claude"):
-        if glob.glob(os.path.join(home, "projects", "*", f"{sid}.jsonl")):
-            return home
-    return ""
+        for path in glob.glob(os.path.join(home, "projects", "*", f"{sid}.jsonl")):
+            try:
+                with open(path, encoding="utf-8", errors="replace") as fh:
+                    for _n, line in zip(range(200), fh):
+                        cwd = re.search(r'"cwd":"([^"]+)"', line)
+                        if cwd:
+                            return home, cwd.group(1)
+            except OSError as err:
+                print(f"label-tabs: transcript {sid} not read: {err}", file=sys.stderr)
+            return home, ""
+    return "", ""
 
 
 def ended_part(key, sid, title, folder, home):
