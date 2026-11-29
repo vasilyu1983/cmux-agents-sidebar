@@ -1296,6 +1296,10 @@ check("a tab whose session has gone shows as an ended row, also with no cmux rec
   mustContain(text, "cd '~/work/my app' && CLAUDE_CONFIG_DIR=~/.claude-work claude --resume " + SID);
   must(!text.includes("not-an-id"), "a session id of another form reached the panel");
   mustContain(text, "unknown: no record of this tab");
+  const copy = withText((t) => t === "Copy");
+  must(copy.length === 1, "the resume line has no Copy button (or more than one): " + copy.length);
+  tap(copy[0]);
+  must(clipboard.includes("cd '~/work/my app' && CLAUDE_CONFIG_DIR=~/.claude-work claude --resume " + SID), "Copy wrote " + JSON.stringify(clipboard.slice(-1)));
   ctx.__setData("workspaces", JSON.stringify(workspaces));
 });
 

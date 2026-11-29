@@ -484,7 +484,7 @@ const view = computed(() => {
         warns: r.info.filter((l) => l[2] === "warn").map((l) => ({ id: l[0], value: l[1] })),
         // A gap opens each new group, and the first fact line when problem lines stand above it.
         lines: ((facts, warned) => facts.map((l, i) => ({ id: l[0], label: l[0], value: l[1], gap: i > 0 ? facts[i - 1][2] !== l[2] : warned,
-          mono: /^(lane|branch|folder|pr|ports)$/.test(l[0]) })))(r.info.filter((l) => l[2] !== "warn"), r.info.some((l) => l[2] === "warn")),
+          mono: /^(lane|branch|folder|pr|ports|resume)$/.test(l[0]) })))(r.info.filter((l) => l[2] !== "warn"), r.info.some((l) => l[2] === "warn")),
       });
     }
     if (!openKids()[r.rowId]) return;
@@ -1681,6 +1681,8 @@ function detailRow(entry) {
             ? Text(() => l().value).font(10.5).monospaced().color(VALUE_INK).lineLimit(2).truncation("middle")
             : Text(() => l().value).font(11.5).color(VALUE_INK).lineLimit(3).truncation("tail"),
           Spacer(),
+          // The resume line has its own Copy button: the command is too long to read whole, and the menu item is hidden.
+          ...(l().id === "resume" ? [Text("Copy").font(10.5).weight("medium").color(BLUE_TEXT).paddingLeading(6).onTap(() => clipboard.write(l().value))] : []),
         ]).paddingTop(() => (l().gap ? 8 : 0))),  // 12 pt read as holes around one-line groups
     ])
       .paddingHorizontal(10).paddingVertical(8)
