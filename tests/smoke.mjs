@@ -1278,5 +1278,64 @@ check("a config item with an account, folder, file or project part that is not p
   }
 });
 
+check("a tab whose session has gone shows as an ended row, also with no cmux record, with its session and resume command", () => {
+  const SID = "11111111-2222-3333-4444-555555555555";
+  ctx.__setData("workspaces", JSON.stringify([{
+    id: "ws-gone", title: "ignored", directory: "/work/gone", color: "#336699", selected: true, unread: 0,
+    description: ["/work/gone", "@home: " + HOME,
+      T(8) + ": ended · sess " + SID + " · title Ship notes · dir ~/work/my app · home ~/.claude-work · last /tmp/lane-x · brief ~/briefs/s8.md · gone · safe · acct work",
+      T(9) + ": ended · sess not-an-id · dir /tmp/x"].join(" | "),
+    tabs: [tab(8, "[gone-8 ended] Ship notes"), tab(9, "[gone-9 ended] Claude Code")],
+    agents: [], prs: [],
+  }]));
+  mustContain(textOf(), "Ship notes");
+  must(withText((t) => /gone-9/.test(t)).length >= 1, "the tab with no session id has no row: " + textOf().slice(0, 600));
+  for (const m of withText((t) => t === "›")) tap(m);
+  const text = textOf();
+  mustContain(text, "Ended");
+  mustContain(text, "cd '~/work/my app' && CLAUDE_CONFIG_DIR=~/.claude-work claude --resume " + SID);
+  must(!text.includes("not-an-id"), "a session id of another form reached the panel");
+  mustContain(text, "unknown: no record of this tab");
+  // Safe to close and lane gone: pills on the row, the state line, a problem line and a band item.
+  must(withText((t) => t === "safe").length === 1 && withText((t) => t === "lane gone").length === 1, "the safe or lane-gone pill is missing");
+  mustContain(text, "Ended: safe to close");
+  mustContain(text, "lane folder deleted: /tmp/lane-x");
+  mustContain(text, "~/briefs/s8.md");
+  must(withText((t) => t === "Close Safe Tabs (1)").length === 1, "the band has no Close Safe Tabs item for the one safe tab");
+  const before = cmuxCalls().length;
+  tap(withText((t) => t === "Yes, close all 1: gone-8")[0]);
+  const closed = cmuxCalls().slice(before);
+  must(closed.length === 1 && closed[0].method === "surface.close" && closed[0].params.workspace_id === "ws-gone", "close calls: " + JSON.stringify(closed));
+  const copy = withText((t) => t === "Copy");
+  must(copy.length === 2, "the resume and brief lines do not each have a Copy button: " + copy.length);
+  tap(copy[0]);
+  must(clipboard.includes("cd '~/work/my app' && CLAUDE_CONFIG_DIR=~/.claude-work claude --resume " + SID), "Copy wrote " + JSON.stringify(clipboard.slice(-1)));
+  ctx.__setData("workspaces", JSON.stringify(workspaces));
+});
+
+check("the message box in the details types into an idle session, and a pin keys on the session id", () => {
+  const SID = "11111111-2222-3333-4444-555555555555";
+  ctx.__setData("workspaces", JSON.stringify([{
+    id: "ws-bare", title: "ignored", directory: "/work/bare", color: "#336699", selected: true, unread: 0,
+    description: ["/work/bare", "@home: " + HOME, "b-idle: sonnet · sess " + SID, "b-work: sonnet"].join(" | "),
+    tabs: [tab(1, "[b-idle] t", { id: B(1) }), tab(2, "[b-work] t", { id: B(2) })],
+    agents: [agent("b-idle", B(1), "idle", "claude"), agent("b-work", B(2), "working", "claude")], prs: [],
+  }]));
+  for (const m of withText((t) => t === "›")) tap(m);
+  const box = (name) => reachable().find((n) => n.type === "textfield" && String(n.props.placeholder ?? "").startsWith("Message to " + name + " "));
+  must(box("b-idle") && box("b-work"), "a live Claude row has no message box");
+  let before = cmuxCalls().length;
+  ctx.__dispatch(box("b-idle").id, "submit", JSON.stringify({ text: "tell lead\nPR is green" }));
+  const sent = cmuxCalls().slice(before);
+  must(sent.length === 1 && sent[0].method === "surface.send_text" && sent[0].params.text === "tell lead PR is green\n", "send calls: " + JSON.stringify(sent));
+  before = cmuxCalls().length;
+  ctx.__dispatch(box("b-work").id, "submit", JSON.stringify({ text: "hello" }));
+  must(cmuxCalls().length === before, "a message was typed into a working session");
+  before = cmuxCalls().length;
+  tap(withText((t) => t === "Pin to Top")[0]);
+  must(cmuxCalls().slice(before).some((c) => String(c.params?.description ?? "").endsWith("@pin: " + SID)), "the pin is not keyed on the session id: " + JSON.stringify(cmuxCalls().slice(before)).slice(0, 300));
+  ctx.__setData("workspaces", JSON.stringify(workspaces));
+});
+
 console.log(failed === 0 ? "\nOK: all checks passed (runtime: " + path.basename(path.dirname(runtimePath)) + ")" : "\nFAILED: " + failed + " check(s)");
 process.exit(failed === 0 ? 0 : 1);

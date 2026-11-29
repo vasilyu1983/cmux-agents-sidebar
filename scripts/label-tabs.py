@@ -5,7 +5,8 @@ A session that waits for the owner gets a mark: "[api-3f !] title".
 A busy session whose transcript got no line for 20 minutes gets "[api-3f ?] title": it may have stalled.
 
 The name is the one other sessions message; it comes from ~/.claude/sessions/<pid>.json.
-A label whose session has gone is removed. Other tabs are left alone (cmux already shows an icon per tool).
+A tab whose session has gone (closed, or cmux restarted) keeps the name as "[api-3f ended]" with the title that
+/resume lists; the panel details give its session id and resume command. Other tabs are left alone (cmux already shows an icon per tool).
 It also keeps a sidebar row "needs-you" on each workspace: the sessions there that wait for the owner, and why.
 
 It writes hive-data.js next to itself: the hive page reads that file to stay current.
@@ -107,6 +108,14 @@ INSIDE = {}  # session id -> its hive keys of this pass (tl, tn, er, ea, lp, cm,
 EDITS = {}  # session id -> {absolute path of an edited file: time of its last edit}, for the overlap of this pass
 FOLDERS = {}  # session id -> its start folder, for the setup inventory of its workspace
 CODEX_INSIDE = {}  # tab id -> the tool counts of its Codex session (codex_tools), for the Inside view
+TABS_FILE = os.path.expanduser("~/.cache/cmux-agents/tabs.json")
+STARTS_FILE = os.path.expanduser("~/.cache/cmux-agents/starts.json")
+CACHE = None  # cache_load()
+# The brief that a first request names: "You are S8b. Read and follow /path/brief.md".
+BRIEF = re.compile(r"[Rr]ead and follow\s+`?([^\s`'\"]+\.md)\b")
+# The name in an old label, so a tab whose session has gone keeps it: "[api-3f]", "[api-3f !]", "[api-3f ended]".
+ENDED_SOURCE = re.compile(r"^\[([^\]]+?)(?: [!?]| ended)?\] ")
+SESSION_HOMES = {}  # session id -> the Claude Code folder that holds its record
 SESSION_TITLES = {}  # session id -> the title of the session, for the names on the views page
 KINDS = ("tool results", "your messages", "replies", "thinking", "attachments")  # parts of the context, in this order
 EDIT_TOOLS = ("Edit", "Write", "NotebookEdit")
@@ -650,6 +659,7 @@ def claude_names():
                 fields += transcript_marks(sid, home)
             if cwd.startswith("/") and os.path.isdir(cwd):
                 FOLDERS[sid] = cwd
+                SESSION_HOMES[sid] = home
                 branch, ahead = git_marks(cwd)
                 if ahead:
                     fields.append(f"ahead {min(ahead, 999)}")
@@ -679,6 +689,196 @@ def file_overlaps(sessions, now):
         if shared:
             found[pid] = [(path, other) for _at, path, other in sorted(shared, key=lambda item: (-item[0], item[1]))]
     return found
+
+
+def ended_tabs(by_id, busy, past):
+    """surface id -> (name, session id, session title, folder, Claude Code folder) for each tab whose Claude Code
+    session has gone: it was closed, or cmux restarted. The tab keeps its name as "[api-3f ended]", with the title
+    that /resume lists, and the panel gets the session id and the resume command. TABS_FILE keeps surface id ->
+    [session id, name, folder, Claude Code folder] of the live sessions (ids, names and paths only, mode 600). A
+    tab with no entry takes the session from the cmux record of the tab and the name from its old label. A tab
+    whose title lost its label (the owner renamed it) is let go. busy: the tabs that run a session or a tool now."""
+    try:
+        with open(TABS_FILE) as fh:
+            kept = json.load(fh)
+    except FileNotFoundError:
+        kept = {}
+    except (OSError, ValueError) as err:
+        print(f"label-tabs: {TABS_FILE} not read: {err}", file=sys.stderr)
+        kept = {}
+    kept = {key: (value + ["", ""])[:4] for key, value in kept.items()
+            if key in by_id and isinstance(value, list) and 2 <= len(value) <= 4 and all(isinstance(v, str) for v in value)}
+    for key, sid, name, *_rest in past:
+        kept[key] = [sid, name, FOLDERS.get(sid, ""), SESSION_HOMES.get(sid, "")]
+    try:
+        with open(os.path.expanduser("~/.cmuxterm/claude-hook-sessions.json")) as fh:
+            records = json.load(fh)
+        bound, sessions = records.get("activeSessionsBySurface") or {}, records.get("sessions") or {}
+    except FileNotFoundError:
+        bound, sessions = {}, {}
+    except (OSError, ValueError, AttributeError) as err:
+        print(f"label-tabs: cmux session records not read: {err}", file=sys.stderr)
+        bound, sessions = {}, {}
+    found = {}
+    for key, (_ref, title, _workspace) in by_id.items():
+        if key in busy:
+            continue
+        old = ENDED_SOURCE.match(title)
+        if not old or (key not in kept and not re.fullmatch(DERIVED_NAME, old.group(1))):
+            kept.pop(key, None)
+            continue
+        sid, name, folder, home = kept.get(key, ["", "", "", ""])
+        name = name or old.group(1)
+        record = bound.get(key)
+        sid = sid or (str(record.get("sessionId") or "") if isinstance(record, dict) else "")
+        if not re.fullmatch(SESSION_ID, sid):
+            found[key] = (name, "", "", "", "", "", "")
+            continue
+        saved = sessions.get(sid) if isinstance(sessions.get(sid), dict) else {}
+        env = ((saved.get("launchCommand") or {}).get("environment") or {}) if isinstance(saved.get("launchCommand"), dict) else {}
+        # The tab's last folder (cmux, else the last live pass) can be a lane clone; resume needs the start folder.
+        last = str(saved.get("cwd") or "") or folder
+        t_home, t_folder, brief = transcript_start(sid)
+        folder = t_folder or folder or last
+        home = t_home or home or str(env.get("CLAUDE_CONFIG_DIR") or "")
+        found[key] = (name, sid, seen_title(sid), folder, home, last, brief)
+    try:
+        fd = os.open(TABS_FILE + ".tmp", os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+        with os.fdopen(fd, "w") as fh:
+            json.dump(kept, fh)
+        os.replace(TABS_FILE + ".tmp", TABS_FILE)
+    except OSError as err:
+        print(f"label-tabs: {TABS_FILE} not written: {err}", file=sys.stderr)
+    return found
+
+
+def cache_load():
+    """The cache of facts that do not change (session id -> [Claude Code folder, start folder, brief]) and of the
+    close checks (folder -> [time, safe]), kept between passes in STARTS_FILE."""
+    global CACHE
+    if CACHE is None:
+        try:
+            with open(STARTS_FILE, encoding="utf-8") as fh:
+                CACHE = json.load(fh)
+        except (OSError, ValueError):
+            CACHE = {}
+        if not isinstance(CACHE, dict):
+            CACHE = {}
+        CACHE.setdefault("starts", {})
+        CACHE.setdefault("safe", {})
+    return CACHE
+
+
+def cache_save():
+    if CACHE is None:
+        return
+    try:
+        fd = os.open(STARTS_FILE + ".tmp", os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+        with os.fdopen(fd, "w") as fh:
+            json.dump(CACHE, fh)
+        os.replace(STARTS_FILE + ".tmp", STARTS_FILE)
+    except OSError as err:
+        print(f"label-tabs: {STARTS_FILE} not written: {err}", file=sys.stderr)
+
+
+def first_ask(entry):
+    """The text that the user typed in one transcript line, or "" for any other line."""
+    message = entry.get("message") if entry.get("type") == "user" else None
+    content = message.get("content") if isinstance(message, dict) else None
+    if isinstance(content, list):
+        content = " ".join(str(b.get("text") or "") for b in content if isinstance(b, dict) and b.get("type") == "text")
+    content = str(content or "").strip()
+    return "" if content.startswith("<") else content
+
+
+def transcript_start(sid):
+    """(Claude Code folder, start folder, brief) of a session, or ("", "", ""). "claude --resume" finds a session
+    only from the folder it started in, which can differ from the folder the tab was in last (a lane clone).
+    The brief is the file that the first request says to read ("Read and follow <file>.md")."""
+    starts = cache_load()["starts"]
+    if isinstance(starts.get(sid), list) and len(starts[sid]) == 3:
+        return tuple(starts[sid])
+    for home, _account in homes("claude", "~/.claude"):
+        for path in glob.glob(os.path.join(home, "projects", "*", f"{sid}.jsonl")):
+            cwd, brief = "", ""
+            try:
+                with open(path, encoding="utf-8", errors="replace") as fh:
+                    for _n, line in zip(range(200), fh):
+                        if not cwd:
+                            found = re.search(r'"cwd":"([^"]+)"', line)
+                            cwd = found.group(1) if found else ""
+                        if '"type":"user"' in line:
+                            try:
+                                ask = first_ask(json.loads(line))
+                            except ValueError:
+                                ask = ""
+                            if ask:
+                                found = BRIEF.search(ask)
+                                brief = found.group(1) if found else ""
+                                break
+            except OSError as err:
+                print(f"label-tabs: transcript {sid} not read: {err}", file=sys.stderr)
+            if cwd:
+                starts[sid] = [home, cwd, brief]
+            return home, cwd, brief
+    return "", "", ""
+
+
+def close_safe(folder):
+    """True when closing an ended tab loses no work: its folder is gone, or it is a git checkout with no changes
+    and no commits that its upstream lacks. A folder with no upstream, or one that git cannot read, is not safe.
+    The answer is kept for 2 minutes, so a pass does not run git for every tab."""
+    if not folder.startswith("/"):
+        return False
+    if not os.path.isdir(folder):
+        return True
+    safe = cache_load()["safe"]
+    now = time.time()
+    if isinstance(safe.get(folder), list) and now - safe[folder][0] < 120:
+        return bool(safe[folder][1])
+    try:
+        out = subprocess.run(["git", "-C", folder, "status", "--porcelain", "--branch"], capture_output=True, text=True, timeout=5)
+        lines = out.stdout.splitlines() if out.returncode == 0 else []
+    except (OSError, subprocess.TimeoutExpired) as err:
+        print(f"label-tabs: git status in {folder}: {err}", file=sys.stderr)
+        lines = []
+    ok = len(lines) == 1 and "..." in lines[0] and "[ahead" not in lines[0]
+    safe[folder] = [now, ok]
+    return ok
+
+
+def path_fields(pairs):
+    """["<word> <path>"] for each absolute path that cannot break the description, with the home folder as "~"."""
+    return [f"{word} " + path.replace(os.path.expanduser("~"), "~", 1) for word, path in pairs
+            if path.startswith("/") and not re.search(r"[|·\t\n]", path) and len(path) < 200]
+
+
+def ended_part(key, sid, title, folder, home, last="", brief=""):
+    """The description part of an ended tab, for the panel: "<surface id>: ended · sess <id> · title <title> ·
+    dir <start folder> · home <Claude Code folder> · last <last folder> · gone · brief <file> · safe · acct <name>".
+    "gone": the last folder was deleted. "safe": closing the tab loses no work (close_safe).
+    A part that could break the description is left out."""
+    title = re.sub(r"\s*[|·]\s*", " - ", title)
+    fields = ["ended"] + ([f"sess {sid}"] if sid else []) + ([f"title {title}"] if title else [])
+    fields += path_fields([("dir", folder), ("home", home), ("last", last if last != folder else ""), ("brief", brief)])
+    if last.startswith("/") and not os.path.isdir(last):
+        fields.append("gone")
+    if sid and close_safe(last or folder):
+        fields.append("safe")
+    named = [name for folder_, name in homes("claude", "~/.claude") if home and folder_ == home and name]
+    return f"{key}: " + " · ".join(fields + [f"acct {named[0]}"] if named else fields)
+
+
+def seen_title(sid):
+    """The session title that the last pass kept in <sid>.seen (its 5th part), or "" when there is none."""
+    if not re.fullmatch(SESSION_ID, sid):
+        return ""
+    try:
+        with open(os.path.expanduser(f"~/.cache/cmux-agents/{sid}.seen")) as fh:
+            parts = fh.read(4000).rstrip("\n").split("\t")
+    except OSError:
+        return ""
+    return clean(parts[4], 60) if len(parts) > 4 else ""
 
 
 def clean_cache(live_ids):
@@ -776,7 +976,8 @@ def hive_agent(fields):
         elif re.fullmatch(r"silent \d{1,4}", field):
             agent["sa"] = int(field[7:])
         elif not field.startswith(("cold ", "waits ", "comp ", "next ", "ahead ", "wrong ", "prompt ", "title ", "screen ", "tok ",
-                                   "err ", "loop ", "overlap ", "silent ", "profile ")) and field != "dup" and "m" not in agent:
+                                   "err ", "loop ", "overlap ", "silent ", "profile ", "sess ", "brief ", "last ", "dir ", "home ")) \
+                and field not in ("dup", "ended", "gone", "safe") and "m" not in agent:
             agent["m"] = field
     return agent
 
@@ -1728,6 +1929,8 @@ def main():
             live.append((key, name, waits, stalled, model, status, since))
             past.append((key, sid, name, status, model))
             fields = model + ([f"waits {clean(waits, 40)}"] if waits else []) + ([f"profile {profile.group(1)}"] if profile else [])
+            # The session id (to match a tab with /resume, and the key of a pin) and the brief it started from.
+            fields += ([f"sess {sid}"] if re.fullmatch(SESSION_ID, sid or "") else []) + path_fields([("brief", transcript_start(sid)[2] if sid else "")])
             if fields and key in by_id:
                 models.setdefault(by_id[key][2], []).append(f"{name}: " + " · ".join(fields))
             labels[key] = f"[{name} !]" if waits else f"[{name} ?]" if stalled else f"[{name}]"
@@ -1747,17 +1950,28 @@ def main():
         fields = ([f"screen {states[key]}"] if key in states else []) + codex.get(key, []) + (
             [f"profile {tab_profiles[key]}"] if key in tab_profiles else [])
         models.setdefault(by_id[key][2], []).append(f"{key}: " + " · ".join(fields))
+    # A tab whose session has gone: one part with its session id, title, folder and account, for the panel.
+    ended = ended_tabs(by_id, set(labels) | screen_keys | set().union(*codex_tabs.values()), past)
+    for key, (_name, sid, title, folder, home, last, brief) in ended.items():
+        if by_id[key][2]:
+            models.setdefault(by_id[key][2], []).append(ended_part(key, sid, title, folder, home, last, brief))
+    cache_save()
     set_models(tree, models, strip_segments(board_runs))
     set_needs_you({workspace: ", ".join(sorted(items))[:120] for workspace, items in waiting.items()})
 
     # A label to strip: a derived name ("api-3f") or the name of a live session (the owner can rename a session
     # to any text). One or more in a row, so a title that got the same label twice is repaired.
     known = "|".join([DERIVED_NAME] + [re.escape(name) for name, *_rest in names.values()])
-    old_label = re.compile(rf"^(\[(?:{known})(?: [!?])?\] )+")
+    old_label = re.compile(rf"^(\[(?:{known})(?: [!?]| ended)?\] )+")
     titles = {}  # surface id -> the title that the tab has after this pass
     for key, (ref, title, _workspace) in by_id.items():
         bare = old_label.sub("", title)
-        wanted = f"{labels[key]} {bare}" if key in labels else bare
+        if key in labels:
+            wanted = f"{labels[key]} {bare}"
+        elif key in ended:
+            wanted = f"[{ended[key][0]} ended] {ended[key][2] or bare}"
+        else:
+            wanted = bare
         titles[key] = wanted
         if wanted == title:
             continue

@@ -12,6 +12,12 @@ statusline=yes
 for tool in cmux jq python3; do
   command -v "$tool" >/dev/null || { echo "install: '$tool' is not installed; see README.md, \"Before you install\"" >&2; exit 1; }
 done
+# The watcher needs Python 3.11 or newer (tomllib). agents-watch.sh looks for one; stop here when it would find none.
+found_py=""
+for p in python3 /opt/homebrew/bin/python3 /usr/local/bin/python3; do
+  "$p" -c 'import tomllib' 2>/dev/null && { found_py="$p"; break; }
+done
+[ -n "$found_py" ] || { echo "install: no python3 with tomllib (Python 3.11 or newer); install one, for example: brew install python" >&2; exit 1; }
 
 put() {  # put <source> <target>
   mkdir -p "$(dirname "$2")"
