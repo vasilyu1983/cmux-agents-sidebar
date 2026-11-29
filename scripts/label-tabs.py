@@ -6,7 +6,7 @@ A busy session whose transcript got no line for 20 minutes gets "[api-3f ?] titl
 
 The name is the one other sessions message; it comes from ~/.claude/sessions/<pid>.json.
 A tab whose session has gone (closed, or cmux restarted) keeps the name as "[api-3f ended]" with the title that
-/resume lists; run "cmux restore --surface" in that tab to start it again. Other tabs are left alone (cmux already shows an icon per tool).
+/resume lists; the panel details give its session id and resume command. Other tabs are left alone (cmux already shows an icon per tool).
 It also keeps a sidebar row "needs-you" on each workspace: the sessions there that wait for the owner, and why.
 
 It writes hive-data.js next to itself: the hive page reads that file to stay current.
