@@ -260,7 +260,7 @@ function sessionsOf(w) {
   }
   return models;
 }
-const sessionName = (tabTitle) => (/^\[(.+?)(?: [!?])?\]/.exec(tabTitle ?? "") ?? [])[1];
+const sessionName = (tabTitle) => (/^\[(.+?)(?: [!?]| ended)?\]/.exec(tabTitle ?? "") ?? [])[1];
 // Context tokens, short: "420K", "1.2M" (one decimal only from 1M); "" when unknown.
 const tokText = (t) => (!(t > 0) ? "" : t >= 999500 ? (t / 1e6).toFixed(1) + "M" : t >= 1000 ? Math.round(t / 1000) + "K" : String(t));
 // "1 file", "2 files".
@@ -1429,7 +1429,7 @@ const guide = (entry, height) =>
 // "[name] title" where the title only repeats the name (a session with a custom name): show it once.
 const rowTitle = (t) => {
   const m = /^\[([^\]]+)\] (.*)$/.exec(t ?? "");
-  return m && m[1].replace(/ [!?]$/, "") === m[2] ? "[" + m[1] + "]" : t;
+  return m && m[1].replace(/ (?:[!?]|ended)$/, "") === m[2] ? "[" + m[1] + "]" : t;
 };
 
 // One line of the project strip: a dim label and its text on one line; the hover shows the whole text. A week

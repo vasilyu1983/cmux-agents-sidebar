@@ -517,5 +517,31 @@ with open(os.path.join(agy_home, ".cache", "cmux-agents", "agy-quota"), "w") as 
 check("an unknown window or a share that is not a number is left out", [i.split(",")[1] for i in watcher.agy_limits()] == ["5h"])
 os.environ["HOME"] = box
 
+# A tab whose Claude Code session has gone keeps its name and gets the title that /resume lists.
+ended_home = tempfile.mkdtemp()
+os.environ["HOME"] = ended_home
+watcher.TABS_FILE = os.path.join(ended_home, "tabs.json")
+os.makedirs(os.path.join(ended_home, ".cache", "cmux-agents"))
+os.makedirs(os.path.join(ended_home, ".cmuxterm"))
+SID_A, SID_B = "aaaaaaaa-0000-0000-0000-000000000001", "bbbbbbbb-0000-0000-0000-000000000002"
+for sid, title in ((SID_A, "Bricks lead lanes"), (SID_B, "Docs cleanup")):
+    with open(os.path.join(ended_home, ".cache", "cmux-agents", sid + ".seen"), "w") as fh:
+        fh.write(f"10\t0\tnext step\t\t{title}\t0\n")
+with open(os.path.join(ended_home, ".cmuxterm", "claude-hook-sessions.json"), "w") as fh:
+    json.dump({"activeSessionsBySurface": {"S2": {"sessionId": SID_B}}}, fh)
+tabs = {"S1": ("surface:1", "Claude Code", "workspace:1"), "S2": ("surface:2", "[api-7a] Claude Code", "workspace:1"),
+        "S3": ("surface:3", "~/src", "workspace:1"), "S4": ("surface:4", "[api-9f !] Claude Code", "workspace:1")}
+watcher.ended_tabs(tabs, {"S1"}, [("S1", SID_A, "api-3f", "idle", [])])
+found = watcher.ended_tabs(tabs, {"S4"}, [])
+check("a session that closed keeps its name and its session title, from the file of the last live pass",
+      found.get("S1") == ("api-3f", "Bricks lead lanes"))
+check("a tab with no entry takes the name from its old label and the session from the cmux record",
+      found.get("S2") == ("api-7a", "Docs cleanup"))
+check("a tab that never had a session, or that runs one now, gets no ended label", "S3" not in found and "S4" not in found)
+check("the tab file keeps ids and names only, readable by the owner only",
+      json.load(open(watcher.TABS_FILE)) == {"S1": [SID_A, "api-3f"]} and os.stat(watcher.TABS_FILE).st_mode & 0o077 == 0)
+check("an ended label is read back as the same name", watcher.ENDED_SOURCE.match("[api-3f ended] Bricks").group(1) == "api-3f")
+os.environ["HOME"] = box
+
 print("OK: all history checks passed" if not failed else f"FAILED: {failed} check(s)")
 sys.exit(1 if failed else 0)

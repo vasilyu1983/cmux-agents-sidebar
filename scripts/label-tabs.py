@@ -5,7 +5,8 @@ A session that waits for the owner gets a mark: "[api-3f !] title".
 A busy session whose transcript got no line for 20 minutes gets "[api-3f ?] title": it may have stalled.
 
 The name is the one other sessions message; it comes from ~/.claude/sessions/<pid>.json.
-A label whose session has gone is removed. Other tabs are left alone (cmux already shows an icon per tool).
+A tab whose session has gone (closed, or cmux restarted) keeps the name as "[api-3f ended]" with the title that
+/resume lists; run "cmux restore --surface" in that tab to start it again. Other tabs are left alone (cmux already shows an icon per tool).
 It also keeps a sidebar row "needs-you" on each workspace: the sessions there that wait for the owner, and why.
 
 It writes hive-data.js next to itself: the hive page reads that file to stay current.
@@ -107,6 +108,9 @@ INSIDE = {}  # session id -> its hive keys of this pass (tl, tn, er, ea, lp, cm,
 EDITS = {}  # session id -> {absolute path of an edited file: time of its last edit}, for the overlap of this pass
 FOLDERS = {}  # session id -> its start folder, for the setup inventory of its workspace
 CODEX_INSIDE = {}  # tab id -> the tool counts of its Codex session (codex_tools), for the Inside view
+TABS_FILE = os.path.expanduser("~/.cache/cmux-agents/tabs.json")
+# The name in an old label, so a tab whose session has gone keeps it: "[api-3f]", "[api-3f !]", "[api-3f ended]".
+ENDED_SOURCE = re.compile(rf"^\[({DERIVED_NAME})(?: [!?]| ended)?\] ")
 SESSION_TITLES = {}  # session id -> the title of the session, for the names on the views page
 KINDS = ("tool results", "your messages", "replies", "thinking", "attachments")  # parts of the context, in this order
 EDIT_TOOLS = ("Edit", "Write", "NotebookEdit")
@@ -679,6 +683,64 @@ def file_overlaps(sessions, now):
         if shared:
             found[pid] = [(path, other) for _at, path, other in sorted(shared, key=lambda item: (-item[0], item[1]))]
     return found
+
+
+def ended_tabs(by_id, busy, past):
+    """surface id -> (name, session title) for each tab whose Claude Code session has gone: it was closed, or cmux
+    restarted. The tab keeps its name as "[api-3f ended]", and the title is the one that /resume lists, so the
+    session can be found again. TABS_FILE keeps surface id -> [session id, name] of the live sessions (ids and
+    names only, mode 600). A tab with no entry takes the session id from the cmux record of the tab and the name
+    from its old label. busy: the tabs that run a session or a tool now."""
+    try:
+        with open(TABS_FILE) as fh:
+            kept = json.load(fh)
+    except FileNotFoundError:
+        kept = {}
+    except (OSError, ValueError) as err:
+        print(f"label-tabs: {TABS_FILE} not read: {err}", file=sys.stderr)
+        kept = {}
+    kept = {key: value for key, value in kept.items() if key in by_id and isinstance(value, list) and len(value) == 2}
+    for key, sid, name, *_rest in past:
+        kept[key] = [sid, name]
+    try:
+        with open(os.path.expanduser("~/.cmuxterm/claude-hook-sessions.json")) as fh:
+            bound = json.load(fh).get("activeSessionsBySurface") or {}
+    except FileNotFoundError:
+        bound = {}
+    except (OSError, ValueError, AttributeError) as err:
+        print(f"label-tabs: cmux session records not read: {err}", file=sys.stderr)
+        bound = {}
+    found = {}
+    for key, (_ref, title, _workspace) in by_id.items():
+        if key in busy:
+            continue
+        sid, name = kept.get(key, ["", ""])
+        old = ENDED_SOURCE.match(title)
+        name = name or (old.group(1) if old else "")
+        record = bound.get(key)
+        sid = sid or (str(record.get("sessionId") or "") if isinstance(record, dict) else "")
+        if name:
+            found[key] = (name, seen_title(sid))
+    try:
+        fd = os.open(TABS_FILE + ".tmp", os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+        with os.fdopen(fd, "w") as fh:
+            json.dump(kept, fh)
+        os.replace(TABS_FILE + ".tmp", TABS_FILE)
+    except OSError as err:
+        print(f"label-tabs: {TABS_FILE} not written: {err}", file=sys.stderr)
+    return found
+
+
+def seen_title(sid):
+    """The session title that the last pass kept in <sid>.seen (its 5th part), or "" when there is none."""
+    if not re.fullmatch(SESSION_ID, sid):
+        return ""
+    try:
+        with open(os.path.expanduser(f"~/.cache/cmux-agents/{sid}.seen")) as fh:
+            parts = fh.read(4000).rstrip("\n").split("\t")
+    except OSError:
+        return ""
+    return clean(parts[4], 60) if len(parts) > 4 else ""
 
 
 def clean_cache(live_ids):
@@ -1753,11 +1815,17 @@ def main():
     # A label to strip: a derived name ("api-3f") or the name of a live session (the owner can rename a session
     # to any text). One or more in a row, so a title that got the same label twice is repaired.
     known = "|".join([DERIVED_NAME] + [re.escape(name) for name, *_rest in names.values()])
-    old_label = re.compile(rf"^(\[(?:{known})(?: [!?])?\] )+")
+    old_label = re.compile(rf"^(\[(?:{known})(?: [!?]| ended)?\] )+")
+    ended = ended_tabs(by_id, set(labels) | screen_keys | set().union(*codex_tabs.values()), past)
     titles = {}  # surface id -> the title that the tab has after this pass
     for key, (ref, title, _workspace) in by_id.items():
         bare = old_label.sub("", title)
-        wanted = f"{labels[key]} {bare}" if key in labels else bare
+        if key in labels:
+            wanted = f"{labels[key]} {bare}"
+        elif key in ended:
+            wanted = f"[{ended[key][0]} ended] {ended[key][1] or bare}"
+        else:
+            wanted = bare
         titles[key] = wanted
         if wanted == title:
             continue

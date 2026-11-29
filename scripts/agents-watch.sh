@@ -6,6 +6,13 @@
 # so the same command also repairs a loop that lost cmux. "agents-watch.sh --stop" only stops it.
 # The loop's process id is kept in ~/.cache/cmux-agents/watch.pid, its error lines in ~/.cache/cmux-agents/watch.log.
 here="$(cd "$(dirname "$0")" && pwd)"
+# label-tabs.py needs Python 3.11 or newer (tomllib). A tab that cmux starts can have a PATH where python3 is the
+# system 3.9, so take the first python3 that has tomllib.
+py=""
+for p in python3 /opt/homebrew/bin/python3 /usr/local/bin/python3; do
+  "$p" -c 'import tomllib' 2>/dev/null && { py="$p"; break; }
+done
+[ -n "$py" ] || { echo "agents-watch: no python3 with tomllib (Python 3.11 or newer) found" >&2; exit 1; }
 cache="$HOME/.cache/cmux-agents"
 pidfile="$cache/watch.pid"
 log="$cache/watch.log"
@@ -21,7 +28,7 @@ if [ "${1:-}" = "--loop" ]; then
     # The log keeps error lines only; past 1 MB it starts again.
     [ "$(stat -f %z "$log" 2>/dev/null || echo 0)" -gt 1048576 ] && : > "$log"
     seq="$(cmux events --snapshot 2>/dev/null | python3 -c 'import json, sys; print(json.load(sys.stdin)["resume"]["latest_seq"])' 2>/dev/null)"
-    python3 "$here/label-tabs.py" || echo "agents-watch: label-tabs.py failed at $(date '+%H:%M:%S')" >&2
+    "$py" "$here/label-tabs.py" || echo "agents-watch: label-tabs.py failed at $(date '+%H:%M:%S')" >&2
     if ! [[ "$seq" =~ ^[0-9]+$ ]]; then
       echo "agents-watch: cmux gave no event number at $(date '+%H:%M:%S'); next pass in 60 seconds" >&2
       sleep 60
