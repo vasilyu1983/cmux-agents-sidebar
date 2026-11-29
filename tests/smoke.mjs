@@ -1278,5 +1278,26 @@ check("a config item with an account, folder, file or project part that is not p
   }
 });
 
+check("a tab whose session has gone shows as an ended row, also with no cmux record, with its session and resume command", () => {
+  const SID = "11111111-2222-3333-4444-555555555555";
+  ctx.__setData("workspaces", JSON.stringify([{
+    id: "ws-gone", title: "ignored", directory: "/work/gone", color: "#336699", selected: true, unread: 0,
+    description: ["/work/gone", "@home: " + HOME,
+      T(8) + ": ended · sess " + SID + " · title Ship notes · dir ~/work/my app · home ~/.claude-work · acct work",
+      T(9) + ": ended · sess not-an-id · dir /tmp/x"].join(" | "),
+    tabs: [tab(8, "[gone-8 ended] Ship notes"), tab(9, "[gone-9 ended] Claude Code")],
+    agents: [], prs: [],
+  }]));
+  mustContain(textOf(), "Ship notes");
+  must(withText((t) => /gone-9/.test(t)).length >= 1, "the tab with no session id has no row: " + textOf().slice(0, 600));
+  for (const m of withText((t) => t === "›")) tap(m);
+  const text = textOf();
+  mustContain(text, "Ended");
+  mustContain(text, "cd '~/work/my app' && CLAUDE_CONFIG_DIR=~/.claude-work claude --resume " + SID);
+  must(!text.includes("not-an-id"), "a session id of another form reached the panel");
+  mustContain(text, "unknown: no record of this tab");
+  ctx.__setData("workspaces", JSON.stringify(workspaces));
+});
+
 console.log(failed === 0 ? "\nOK: all checks passed (runtime: " + path.basename(path.dirname(runtimePath)) + ")" : "\nFAILED: " + failed + " check(s)");
 process.exit(failed === 0 ? 0 : 1);

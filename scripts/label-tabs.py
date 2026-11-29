@@ -110,7 +110,8 @@ FOLDERS = {}  # session id -> its start folder, for the setup inventory of its w
 CODEX_INSIDE = {}  # tab id -> the tool counts of its Codex session (codex_tools), for the Inside view
 TABS_FILE = os.path.expanduser("~/.cache/cmux-agents/tabs.json")
 # The name in an old label, so a tab whose session has gone keeps it: "[api-3f]", "[api-3f !]", "[api-3f ended]".
-ENDED_SOURCE = re.compile(rf"^\[({DERIVED_NAME})(?: [!?]| ended)?\] ")
+ENDED_SOURCE = re.compile(r"^\[([^\]]+?)(?: [!?]| ended)?\] ")
+SESSION_HOMES = {}  # session id -> the Claude Code folder that holds its record
 SESSION_TITLES = {}  # session id -> the title of the session, for the names on the views page
 KINDS = ("tool results", "your messages", "replies", "thinking", "attachments")  # parts of the context, in this order
 EDIT_TOOLS = ("Edit", "Write", "NotebookEdit")
@@ -654,6 +655,7 @@ def claude_names():
                 fields += transcript_marks(sid, home)
             if cwd.startswith("/") and os.path.isdir(cwd):
                 FOLDERS[sid] = cwd
+                SESSION_HOMES[sid] = home
                 branch, ahead = git_marks(cwd)
                 if ahead:
                     fields.append(f"ahead {min(ahead, 999)}")
@@ -686,11 +688,12 @@ def file_overlaps(sessions, now):
 
 
 def ended_tabs(by_id, busy, past):
-    """surface id -> (name, session title) for each tab whose Claude Code session has gone: it was closed, or cmux
-    restarted. The tab keeps its name as "[api-3f ended]", and the title is the one that /resume lists, so the
-    session can be found again. TABS_FILE keeps surface id -> [session id, name] of the live sessions (ids and
-    names only, mode 600). A tab with no entry takes the session id from the cmux record of the tab and the name
-    from its old label. busy: the tabs that run a session or a tool now."""
+    """surface id -> (name, session id, session title, folder, Claude Code folder) for each tab whose Claude Code
+    session has gone: it was closed, or cmux restarted. The tab keeps its name as "[api-3f ended]", with the title
+    that /resume lists, and the panel gets the session id and the resume command. TABS_FILE keeps surface id ->
+    [session id, name, folder, Claude Code folder] of the live sessions (ids, names and paths only, mode 600). A
+    tab with no entry takes the session from the cmux record of the tab and the name from its old label. A tab
+    whose title lost its label (the owner renamed it) is let go. busy: the tabs that run a session or a tool now."""
     try:
         with open(TABS_FILE) as fh:
             kept = json.load(fh)
@@ -699,28 +702,39 @@ def ended_tabs(by_id, busy, past):
     except (OSError, ValueError) as err:
         print(f"label-tabs: {TABS_FILE} not read: {err}", file=sys.stderr)
         kept = {}
-    kept = {key: value for key, value in kept.items() if key in by_id and isinstance(value, list) and len(value) == 2}
+    kept = {key: (value + ["", ""])[:4] for key, value in kept.items()
+            if key in by_id and isinstance(value, list) and 2 <= len(value) <= 4 and all(isinstance(v, str) for v in value)}
     for key, sid, name, *_rest in past:
-        kept[key] = [sid, name]
+        kept[key] = [sid, name, FOLDERS.get(sid, ""), SESSION_HOMES.get(sid, "")]
     try:
         with open(os.path.expanduser("~/.cmuxterm/claude-hook-sessions.json")) as fh:
-            bound = json.load(fh).get("activeSessionsBySurface") or {}
+            records = json.load(fh)
+        bound, sessions = records.get("activeSessionsBySurface") or {}, records.get("sessions") or {}
     except FileNotFoundError:
-        bound = {}
+        bound, sessions = {}, {}
     except (OSError, ValueError, AttributeError) as err:
         print(f"label-tabs: cmux session records not read: {err}", file=sys.stderr)
-        bound = {}
+        bound, sessions = {}, {}
     found = {}
     for key, (_ref, title, _workspace) in by_id.items():
         if key in busy:
             continue
-        sid, name = kept.get(key, ["", ""])
         old = ENDED_SOURCE.match(title)
-        name = name or (old.group(1) if old else "")
+        if not old or (key not in kept and not re.fullmatch(DERIVED_NAME, old.group(1))):
+            kept.pop(key, None)
+            continue
+        sid, name, folder, home = kept.get(key, ["", "", "", ""])
+        name = name or old.group(1)
         record = bound.get(key)
         sid = sid or (str(record.get("sessionId") or "") if isinstance(record, dict) else "")
-        if name:
-            found[key] = (name, seen_title(sid))
+        if not re.fullmatch(SESSION_ID, sid):
+            found[key] = (name, "", "", "", "")
+            continue
+        saved = sessions.get(sid) if isinstance(sessions.get(sid), dict) else {}
+        folder = folder or str(saved.get("cwd") or "")
+        env = ((saved.get("launchCommand") or {}).get("environment") or {}) if isinstance(saved.get("launchCommand"), dict) else {}
+        home = home or str(env.get("CLAUDE_CONFIG_DIR") or "") or transcript_home(sid)
+        found[key] = (name, sid, seen_title(sid), folder, home)
     try:
         fd = os.open(TABS_FILE + ".tmp", os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
         with os.fdopen(fd, "w") as fh:
@@ -729,6 +743,26 @@ def ended_tabs(by_id, busy, past):
     except OSError as err:
         print(f"label-tabs: {TABS_FILE} not written: {err}", file=sys.stderr)
     return found
+
+
+def transcript_home(sid):
+    """The Claude Code folder (of any listed account) that holds the transcript of a session, or ""."""
+    for home, _account in homes("claude", "~/.claude"):
+        if glob.glob(os.path.join(home, "projects", "*", f"{sid}.jsonl")):
+            return home
+    return ""
+
+
+def ended_part(key, sid, title, folder, home):
+    """The description part of an ended tab, for the panel: "<surface id>: ended · sess <id> · title <title> ·
+    dir <folder> · home <Claude Code folder> · acct <name>". A part that could break the description is left out."""
+    title = re.sub(r"\s*[|·]\s*", " - ", title)
+    fields = ["ended"] + ([f"sess {sid}"] if sid else []) + ([f"title {title}"] if title else [])
+    for word, path in (("dir", folder), ("home", home)):
+        if path.startswith("/") and not re.search(r"[|·\t\n]", path) and len(path) < 200:
+            fields.append(f"{word} " + path.replace(os.path.expanduser("~"), "~", 1))
+    named = [name for folder_, name in homes("claude", "~/.claude") if home and folder_ == home and name]
+    return f"{key}: " + " · ".join(fields + [f"acct {named[0]}"] if named else fields)
 
 
 def seen_title(sid):
@@ -1809,6 +1843,11 @@ def main():
         fields = ([f"screen {states[key]}"] if key in states else []) + codex.get(key, []) + (
             [f"profile {tab_profiles[key]}"] if key in tab_profiles else [])
         models.setdefault(by_id[key][2], []).append(f"{key}: " + " · ".join(fields))
+    # A tab whose session has gone: one part with its session id, title, folder and account, for the panel.
+    ended = ended_tabs(by_id, set(labels) | screen_keys | set().union(*codex_tabs.values()), past)
+    for key, (_name, sid, title, folder, home) in ended.items():
+        if by_id[key][2]:
+            models.setdefault(by_id[key][2], []).append(ended_part(key, sid, title, folder, home))
     set_models(tree, models, strip_segments(board_runs))
     set_needs_you({workspace: ", ".join(sorted(items))[:120] for workspace, items in waiting.items()})
 
@@ -1816,14 +1855,13 @@ def main():
     # to any text). One or more in a row, so a title that got the same label twice is repaired.
     known = "|".join([DERIVED_NAME] + [re.escape(name) for name, *_rest in names.values()])
     old_label = re.compile(rf"^(\[(?:{known})(?: [!?]| ended)?\] )+")
-    ended = ended_tabs(by_id, set(labels) | screen_keys | set().union(*codex_tabs.values()), past)
     titles = {}  # surface id -> the title that the tab has after this pass
     for key, (ref, title, _workspace) in by_id.items():
         bare = old_label.sub("", title)
         if key in labels:
             wanted = f"{labels[key]} {bare}"
         elif key in ended:
-            wanted = f"[{ended[key][0]} ended] {ended[key][1] or bare}"
+            wanted = f"[{ended[key][0]} ended] {ended[key][2] or bare}"
         else:
             wanted = bare
         titles[key] = wanted

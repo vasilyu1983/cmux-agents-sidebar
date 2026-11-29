@@ -220,6 +220,11 @@ function sessionsOf(w) {
       else if (f.startsWith("prompt ")) s.prompt = f.slice(7, 67);
       // "title Fix the login test": the title of the session in its tool, for a tab with no title of its own.
       else if (f.startsWith("title ")) s.title = f.slice(6, 54);
+      // An ended tab (its session has gone): "ended", "sess <id>", "dir <folder>", "home <Claude Code folder>".
+      // A field that does not have this form is left out.
+      else if (f === "ended") s.ended = true;
+      else if (f.startsWith("sess ")) { if (/^sess [0-9a-f-]{36}$/.test(f)) s.sid = f.slice(5); }
+      else if (/^(dir|home) /.test(f)) { const m = /^(dir|home) ([~/][^\t]{0,199})$/.exec(f); if (m) s[m[1]] = m[2]; }
       else if (f.startsWith("screen ")) {
         // "screen asks": the state read from the terminal screen, for a tool that publishes no state.
         // Only "working", "asks" and "idle" count; another form is left out.
@@ -260,6 +265,17 @@ function sessionsOf(w) {
   }
   return models;
 }
+// The command that resumes an ended Claude Code session in its folder and with its account folder.
+const shq = (x) => (/^[\w~/.+-]+$/.test(x) ? x : "'" + x.replace(/'/g, "'\\''") + "'");
+const resumeOf = (s) => (!(s.ended && s.sid) ? ""
+  : (s.dir ? "cd " + shq(s.dir) + " && " : "") + (s.home && s.home !== "~/.claude" ? "CLAUDE_CONFIG_DIR=" + shq(s.home) + " " : "")
+    + "claude --resume " + s.sid);
+// The tabs whose session has gone and that cmux lists no agent for: the watcher still names them ("ended"), so each
+// gets a row of its own, with the folder that the watcher kept.
+const endedTabs = (w, models) => (w.tabs ?? []).filter((t) => models[String(t.id ?? "").toUpperCase()]?.ended
+  && !(w.agents ?? []).some((b) => b.panelId === t.id || (b.surfaceId && b.surfaceId === t.surfaceId)))
+  .map((t) => ({ id: "ended:" + t.id, status: "ended", panelId: t.id, kind: "claude", title: "", directory: models[String(t.id).toUpperCase()].dir ?? "",
+    lastActivityAt: data.clock()?.epoch ?? 0 }));
 const sessionName = (tabTitle) => (/^\[(.+?)(?: [!?]| ended)?\]/.exec(tabTitle ?? "") ?? [])[1];
 // Context tokens, short: "420K", "1.2M" (one decimal only from 1M); "" when unknown.
 const tokText = (t) => (!(t > 0) ? "" : t >= 999500 ? (t / 1e6).toFixed(1) + "M" : t >= 1000 ? Math.round(t / 1000) + "K" : String(t));
@@ -291,6 +307,7 @@ const onAgents = (a, sess) => a.status === "needs_input" && sess.screen !== "ask
 // Otherwise "screen asks" / "screen working" from the watcher counts.
 const lookOf = (a, sess) =>
   onAgents(a, sess) ? "idle"
+    : sess.ended && a.status !== "working" && a.status !== "needs_input" ? "ended"
     : a.status === "working" || a.status === "needs_input" || a.status === "ended" ? a.status
     : sess.screen === "asks" ? "needs_input" : sess.screen === "working" ? "working" : a.status;
 // A session whose next step is the reader's has the orange of "needs you", as its pill and its chip. Only a session
@@ -495,7 +512,7 @@ const view = computed(() => {
     const rows = [];
     const models = sessionsOf(w);
     const winners = new Set(onePerTab(w).map((x) => x.a));
-    for (const a of w.agents ?? []) {
+    for (const a of [...(w.agents ?? []), ...endedTabs(w, models)]) {
       // The title of the tab that hosts the agent. label-tabs.py puts the session name there ("[api-3f] title"),
       // so the row shows which session it is, not only "Claude".
       const tab = tabOf(w, a);
@@ -584,6 +601,7 @@ const view = computed(() => {
         stalled,
         cold: sess.look === "idle" ? String(sess.cold ?? "").replace(/^cold /, "❄") : "",
         folder: String(a.directory ?? ""),
+        resume: resumeOf(sess),
         // Why the session waits, and its context share when that is 80% or more (the row shows it in red).
         wait: agentsWait ? "agents running" : a.status === "needs_input" ? sess.wait ?? "" : "",
         // The menu of the row is built with it, so the key also carries the files of "Open config".
@@ -596,7 +614,7 @@ const view = computed(() => {
         // what the row or its band already shows (tool, cost, context share, title). Three groups, in this order:
         // run (how the session runs), work (where it works), history (what was asked).
         info: [
-          ["state", (agentsWait ? STATUS.idle : statusOf(a)).label + (a.sinceEpoch && a.status !== "idle" ? " for " + fmtElapsed(epoch - a.sinceEpoch) : ""), "run"],
+          ["state", (agentsWait ? STATUS.idle : sess.look === "ended" ? STATUS.ended : statusOf(a)).label + (a.sinceEpoch && a.status !== "idle" ? " for " + fmtElapsed(epoch - a.sinceEpoch) : ""), "run"],
           ["waits", agentsWait ? "agents running: its subagents still work after its turn ended" : a.status === "needs_input" ? sess.wait ?? "" : "", "run"],
           ["next", a.status === "working" ? "" : sess.next ?? "", "run"],
           // Problems form the "warn" group: amber lines on top of the details, one problem a line, with no label.
@@ -611,6 +629,9 @@ const view = computed(() => {
           ["cache", sess.cold ? sess.cold + " tokens to rewrite on the next message" : "", "run"],
           // The model line adds the version and effort to the one word of the row ("Opus 5.5 medium").
           ["model", sess.model ?? "", "run"],
+          // An ended tab: the session id, and the command that resumes it (also in the menu, "Copy Resume Command").
+          ["session", sess.ended ? sess.sid ?? "unknown: no record of this tab" : "", "run"],
+          ["resume", resumeOf(sess), "run"],
           ["tokens", sess.tok > 0 ? tokText(sess.tok) + " in context" : "", "run"],
           // The account shows here only when the row does not name it: the primary account of the tool.
           ["account", !sess.acct && accountMarks().primary && /claude|codex/.test(String(a.kind ?? "")) ? accountMarks().primary + " (primary)" : "", "run"],
@@ -1575,6 +1596,7 @@ function rowMenu(entry) {
     // what a reader passes to another session.
     Button(() => "Copy name" + (entry().sessName ? ": " + entry().sessName : ""), () => clipboard.write(entry().sessName || entry().tabTitle)),
     Button("Copy Folder Path", () => clipboard.write(entry().folder)),
+    ...(entry().resume ? [Button("Copy Resume Command", () => clipboard.write(entry().resume))] : []),
     // No item when the session has no PR: the menu cannot grey an item out.
     ...(entry().prText ? [Button(() => "Copy PR " + String(entry().prText).split(" ")[0], () => clipboard.write(String(entry().prText).split(" ")[0]))] : []),
     Divider(),

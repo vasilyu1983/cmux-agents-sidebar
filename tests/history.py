@@ -528,19 +528,30 @@ for sid, title in ((SID_A, "Bricks lead lanes"), (SID_B, "Docs cleanup")):
     with open(os.path.join(ended_home, ".cache", "cmux-agents", sid + ".seen"), "w") as fh:
         fh.write(f"10\t0\tnext step\t\t{title}\t0\n")
 with open(os.path.join(ended_home, ".cmuxterm", "claude-hook-sessions.json"), "w") as fh:
-    json.dump({"activeSessionsBySurface": {"S2": {"sessionId": SID_B}}}, fh)
-tabs = {"S1": ("surface:1", "Claude Code", "workspace:1"), "S2": ("surface:2", "[api-7a] Claude Code", "workspace:1"),
-        "S3": ("surface:3", "~/src", "workspace:1"), "S4": ("surface:4", "[api-9f !] Claude Code", "workspace:1")}
+    json.dump({"activeSessionsBySurface": {"S2": {"sessionId": SID_B}},
+               "sessions": {SID_B: {"cwd": "/src/app", "launchCommand": {"environment": {"CLAUDE_CONFIG_DIR": "/x/.claude-work"}}}}}, fh)
+tabs = {"S1": ("surface:1", "[api-3f] Claude Code", "workspace:1"), "S2": ("surface:2", "[api-7a] Claude Code", "workspace:1"),
+        "S3": ("surface:3", "~/src", "workspace:1"), "S4": ("surface:4", "[api-9f !] Claude Code", "workspace:1"),
+        "S5": ("surface:5", "[notes] my own title", "workspace:1")}
+watcher.FOLDERS[SID_A], watcher.SESSION_HOMES[SID_A] = "/src/api", "/x/.claude"
 watcher.ended_tabs(tabs, {"S1"}, [("S1", SID_A, "api-3f", "idle", [])])
 found = watcher.ended_tabs(tabs, {"S4"}, [])
-check("a session that closed keeps its name and its session title, from the file of the last live pass",
-      found.get("S1") == ("api-3f", "Bricks lead lanes"))
+check("a session that closed keeps its name, id, title, folder and Claude Code folder from the last live pass",
+      found.get("S1") == ("api-3f", SID_A, "Bricks lead lanes", "/src/api", "/x/.claude"))
 check("a tab with no entry takes the name from its old label and the session from the cmux record",
-      found.get("S2") == ("api-7a", "Docs cleanup"))
-check("a tab that never had a session, or that runs one now, gets no ended label", "S3" not in found and "S4" not in found)
-check("the tab file keeps ids and names only, readable by the owner only",
-      json.load(open(watcher.TABS_FILE)) == {"S1": [SID_A, "api-3f"]} and os.stat(watcher.TABS_FILE).st_mode & 0o077 == 0)
+      found.get("S2") == ("api-7a", SID_B, "Docs cleanup", "/src/app", "/x/.claude-work"))
+check("a tab that never had a session, runs one now, or has a bracket title of its own gets no ended label",
+      not {"S3", "S4", "S5"} & set(found))
+check("the tab file keeps ids, names and paths only, readable by the owner only",
+      json.load(open(watcher.TABS_FILE)) == {"S1": [SID_A, "api-3f", "/src/api", "/x/.claude"]}
+      and os.stat(watcher.TABS_FILE).st_mode & 0o077 == 0)
+renamed = dict(tabs, S1=("surface:1", "my notes", "workspace:1"))
+check("a tab that the owner renamed is let go", "S1" not in watcher.ended_tabs(renamed, set(), [])
+      and json.load(open(watcher.TABS_FILE)) == {})
 check("an ended label is read back as the same name", watcher.ENDED_SOURCE.match("[api-3f ended] Bricks").group(1) == "api-3f")
+check("the panel part of an ended tab has its session, title and folders, and no separator of the description",
+      watcher.ended_part("S2", SID_B, "Docs | cleanup", "/src/app", "/x/.claude-work")
+      == f"S2: ended · sess {SID_B} · title Docs - cleanup · dir /src/app · home /x/.claude-work")
 os.environ["HOME"] = box
 
 print("OK: all history checks passed" if not failed else f"FAILED: {failed} check(s)")
