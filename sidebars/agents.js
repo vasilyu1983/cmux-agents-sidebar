@@ -57,11 +57,14 @@ const saved = computed(() => {
 const PIN_NAME = /^[A-Za-z0-9._-]{1,40}$/;
 const [pinsS, setPinsS] = signal({});
 const pinsOf = (w) => pinsS()[w.id] ?? (descOf(w).split(" | ").find((p) => p.startsWith("@pin: ")) ?? "").slice(6).split(",").filter((n) => PIN_NAME.test(n));
+// A pin keys on the session id when the watcher gives one, so a renamed session keeps its pin; else on the name.
+const pinKey = (row) => (row.sid || row.sessName || "");
+const isPinned = (w, row) => pinsOf(w).some((p) => p && (p === row.sid || p === row.sessName));
 function togglePin(row) {
   const w = (data.workspaces() ?? []).find((x) => x.id === row.wsId);
-  if (!w || !PIN_NAME.test(row.sessName)) return;
+  if (!w || !PIN_NAME.test(pinKey(row))) return;
   const now = pinsOf(w);
-  const next = now.includes(row.sessName) ? now.filter((n) => n !== row.sessName) : [...now, row.sessName];
+  const next = isPinned(w, row) ? now.filter((n) => n !== row.sid && n !== row.sessName) : [...now, pinKey(row)];
   setPinsS({ ...pinsS(), [w.id]: next });
   const parts = descOf(w).split(" | ").filter((p) => !p.startsWith("@pin: "));
   cmux("workspace.action", { workspace_id: w.id, action: "set_description", description: [...parts, ...(next.length ? ["@pin: " + next.join(",")] : [])].join(" | ") });
@@ -222,9 +225,9 @@ function sessionsOf(w) {
       else if (f.startsWith("title ")) s.title = f.slice(6, 54);
       // An ended tab (its session has gone): "ended", "sess <id>", "dir <folder>", "home <Claude Code folder>".
       // A field that does not have this form is left out.
-      else if (f === "ended") s.ended = true;
+      else if (f === "ended" || f === "gone" || f === "safe") s[f] = true;
       else if (f.startsWith("sess ")) { if (/^sess [0-9a-f-]{36}$/.test(f)) s.sid = f.slice(5); }
-      else if (/^(dir|home) /.test(f)) { const m = /^(dir|home) ([~/][^\t]{0,199})$/.exec(f); if (m) s[m[1]] = m[2]; }
+      else if (/^(dir|home|last|brief) /.test(f)) { const m = /^(dir|home|last|brief) ([~/][^\t]{0,199})$/.exec(f); if (m) s[m[1]] = m[2]; }
       else if (f.startsWith("screen ")) {
         // "screen asks": the state read from the terminal screen, for a tool that publishes no state.
         // Only "working", "asks" and "idle" count; another form is left out.
@@ -405,6 +408,9 @@ function pillsOf(a, sess, w) {
   // 10 compactions or more: yellow, a fresh session with a hand-over costs less.
   add("comp", sess.comp >= 3 ? "⟳" + sess.comp : "", sess.comp >= 10 ? "#FFD60A" : META, NEUTRAL);
   plain("cold", sess.look === "idle" ? String(sess.cold ?? "").replace(/^cold /, "❄") : "");
+  // An ended tab: "safe" when closing it loses no work (label-tabs.py close_safe), "lane gone" when its lane was deleted.
+  add("gone", sess.ended && sess.gone ? "lane gone" : "", ORANGE);
+  add("safe", sess.ended && sess.safe ? "safe" : "", "#30D158", NEUTRAL);
   // The account has a pill, in its colour. The tool has none: the end of the second line names the model or the tool.
   // A PR without an alert and the lane folder are not exceptions: they are in the detail lines only.
   add("tool", sess.acct, acctColor(sess.acct));
@@ -481,10 +487,11 @@ const view = computed(() => {
       into.push({
         key: "d:" + r.key + ":" + r.info.map((l) => l[0] + "=" + l[1]).join("|"), kind: "detail", wsId: r.wsId,
         wsColor: r.wsColor, surfaceId: r.surfaceId,
+        send: r.canSend ? { name: r.sessName || r.tabTitle, row: { surfaceId: r.surfaceId, wsId: r.wsId, agent: r.agent, look: r.look } } : null,
         warns: r.info.filter((l) => l[2] === "warn").map((l) => ({ id: l[0], value: l[1] })),
         // A gap opens each new group, and the first fact line when problem lines stand above it.
         lines: ((facts, warned) => facts.map((l, i) => ({ id: l[0], label: l[0], value: l[1], gap: i > 0 ? facts[i - 1][2] !== l[2] : warned,
-          mono: /^(lane|branch|folder|pr|ports|resume)$/.test(l[0]) })))(r.info.filter((l) => l[2] !== "warn"), r.info.some((l) => l[2] === "warn")),
+          mono: /^(lane|branch|folder|pr|ports|resume|brief|last folder)$/.test(l[0]) })))(r.info.filter((l) => l[2] !== "warn"), r.info.some((l) => l[2] === "warn")),
       });
     }
     if (!openKids()[r.rowId]) return;
@@ -602,6 +609,10 @@ const view = computed(() => {
         cold: sess.look === "idle" ? String(sess.cold ?? "").replace(/^cold /, "❄") : "",
         folder: String(a.directory ?? ""),
         resume: resumeOf(sess),
+        sid: sess.sid ?? "",
+        safe: Boolean(sess.ended && sess.safe),
+        // A message box in the details: only for a live session of a tool that takes typed text (sendCommand).
+        canSend: Boolean(commandsOf(a).send) && !sess.ended && a.status !== "ended",
         // Why the session waits, and its context share when that is 80% or more (the row shows it in red).
         wait: agentsWait ? "agents running" : a.status === "needs_input" ? sess.wait ?? "" : "",
         // The menu of the row is built with it, so the key also carries the files of "Open config".
@@ -614,7 +625,7 @@ const view = computed(() => {
         // what the row or its band already shows (tool, cost, context share, title). Three groups, in this order:
         // run (how the session runs), work (where it works), history (what was asked).
         info: [
-          ["state", (agentsWait ? STATUS.idle : sess.look === "ended" ? STATUS.ended : statusOf(a)).label + (a.sinceEpoch && a.status !== "idle" ? " for " + fmtElapsed(epoch - a.sinceEpoch) : ""), "run"],
+          ["state", (agentsWait ? STATUS.idle : sess.look === "ended" ? STATUS.ended : statusOf(a)).label + (sess.look === "ended" && sess.safe ? ": safe to close" : "") + (a.sinceEpoch && a.status !== "idle" ? " for " + fmtElapsed(epoch - a.sinceEpoch) : ""), "run"],
           ["waits", agentsWait ? "agents running: its subagents still work after its turn ended" : a.status === "needs_input" ? sess.wait ?? "" : "", "run"],
           ["next", a.status === "working" ? "" : sess.next ?? "", "run"],
           // Problems form the "warn" group: amber lines on top of the details, one problem a line, with no label.
@@ -623,6 +634,8 @@ const view = computed(() => {
           ["overlap", sess.overlap ? many(sess.overlap, "file", "files") + " also edited by another session" : "", "warn"],
           ["silent", sess.silent ? many(sess.silent, "subagent", "subagents") + " silent for 10 min or more" : "", "warn"],
           ["duplicate", sess.dup ? "duplicate: another live session works in this folder on this branch" : "", "warn"],
+          // The tab worked in a lane clone that was deleted: what was not pushed from there is gone.
+          ["gone", sess.gone ? "lane folder deleted: " + (sess.last ?? "") : "", "warn"],
           // Three compactions or more is a problem: a fresh session with a hand-over costs less context.
           // The count is on the row (⟳17), so the problem line gives only the advice.
           ["compacted", sess.comp > 0 ? (sess.comp >= 3 ? "compacted often: start a fresh session" : sess.comp + "×") : "", sess.comp >= 3 ? "warn" : "run"],
@@ -630,8 +643,10 @@ const view = computed(() => {
           // The model line adds the version and effort to the one word of the row ("Opus 5.5 medium").
           ["model", sess.model ?? "", "run"],
           // An ended tab: the session id, and the command that resumes it (also in the menu, "Copy Resume Command").
-          ["session", sess.ended ? sess.sid ?? "unknown: no record of this tab" : "", "run"],
+          // The session id matches a tab with the /resume list; the brief is the file its first request named.
+          ["session", sess.sid ?? (sess.ended ? "unknown: no record of this tab" : ""), "run"],
           ["resume", resumeOf(sess), "run"],
+          ["brief", sess.brief ?? "", "run"],
           ["tokens", sess.tok > 0 ? tokText(sess.tok) + " in context" : "", "run"],
           // The account shows here only when the row does not name it: the primary account of the tool.
           ["account", !sess.acct && accountMarks().primary && /claude|codex/.test(String(a.kind ?? "")) ? accountMarks().primary + " (primary)" : "", "run"],
@@ -642,6 +657,7 @@ const view = computed(() => {
           ["branch", tab?.branch ? tab.branch + (tab.dirty ? " (changed files)" : "") : "", "work"],
           ["unpushed", sess.ahead > 0 ? sess.ahead + " commit(s) that no remote holds" : "", "work"],
           ["folder", String(a.directory ?? "").replace(/^\/Users\/[^/]+/, "~"), "work"],
+          ["last folder", sess.gone ? "" : sess.last ?? "", "work"],
           ["ports", (tab?.ports ?? []).join(", "), "work"],
           // A text that starts with "<" or "[SYSTEM" is a notice that the tool added (an event, a reminder), not an
           // ask of the owner. The same text twice shows once, and a one-word ask ("done", "closed") says too little.
@@ -693,14 +709,18 @@ const view = computed(() => {
     });
     // "Close finished": the idle sessions of the group that are not pinned and not the open one. The menu is built
     // with the row, so the key carries the list and the menu is built again when it changes.
-    const finished = rows.filter((r) => r.look === "idle" && !r.focused && r.surfaceId && !pinsOf(w).includes(r.sessName))
+    const finished = rows.filter((r) => r.look === "idle" && !r.focused && r.surfaceId && !isPinned(w, r))
+      .map((r) => ({ name: r.sessName || r.tabTitle, surfaceId: r.surfaceId }));
+    // "Close safe": ended tabs whose work is pushed or whose lane is gone (the "safe" pill).
+    const safeTabs = rows.filter((r) => r.safe && !r.focused && r.surfaceId && !isPinned(w, r))
       .map((r) => ({ name: r.sessName || r.tabTitle, surfaceId: r.surfaceId }));
     out.push({
       // An empty workspace is a thin line, not a band: the key carries the form, as for the rows.
       // The start menu is built with the row, so the key also carries its items.
-      key: "h:" + w.id + (rows.length ? "" : ":e") + ":" + launchList().map((x) => x.tool + "." + x.acct + (x.cmd ?? "") + (x.name ?? "") + "/" + x.profiles.join("/")).join(",") + ":" + cfgKey(w.id) + ":f" + finished.map((f) => f.surfaceId).join(","),
+      key: "h:" + w.id + (rows.length ? "" : ":e") + ":" + launchList().map((x) => x.tool + "." + x.acct + (x.cmd ?? "") + (x.name ?? "") + "/" + x.profiles.join("/")).join(",") + ":" + cfgKey(w.id) + ":f" + finished.map((f) => f.surfaceId).join(",") + ":s" + safeTabs.map((f) => f.surfaceId).join(","),
       launch: launchList(),
       finished,
+      safeTabs,
       kind: "header",
       wsId: w.id,
       // The project folder names the group. w.title is the title of the focused tab, which reads like one more session.
@@ -721,8 +741,7 @@ const view = computed(() => {
     for (const r of rows) if (r.look === "needs_input") waiting.push({ ...r, key: "n:" + r.key });
     for (const r of rows) flat.push({ ...r, age: epoch - (r.agent.lastActivityAt ?? epoch) });
     // A pinned session shows in the top block, also while its group is folded, and not a second time in the group.
-    const pins = pinsOf(w);
-    for (const r of rows) if (pins.includes(r.sessName)) { r.pinned = true; pinned.push({ ...r, key: "p:" + r.key }); }
+    for (const r of rows) if (isPinned(w, r)) { r.pinned = true; pinned.push({ ...r, key: "p:" + r.key }); }
     // A search looks inside folded groups too: a match in a folded group must show.
     if (collapsed()[w.id] && !query().trim()) continue;
     // A waiting session also shows in the top block; its copy in the workspace has its own key.
@@ -1320,6 +1339,12 @@ const bandMenu = (entry) => {
     Divider(),
     ...done.map((x) => Button("Yes, close " + x.name, () => closeTabs(ws(), [x]))),
   ])] : [];
+  const safe = entry().safeTabs ?? [];
+  if (safe.length) close.push(...(close.length ? [] : [Divider()]), Menu("Close Safe Tabs (" + safe.length + ")", [
+    Button("Yes, close all " + safe.length + ": " + (names(safe).length > 60 ? names(safe).slice(0, 59) + "…" : names(safe)), () => closeTabs(ws(), safe)),
+    Divider(),
+    ...safe.map((x) => Button("Yes, close " + x.name, () => closeTabs(ws(), [x]))),
+  ]));
   // The colour of the group is the cmux workspace colour, so the band, the hive page and the cmux sidebar change together.
   const setColor = (color) => cmux("workspace.action", color ? { workspace_id: ws(), action: "set_color", color } : { workspace_id: ws(), action: "clear_color" });
   const colour = Menu("Workspace Colour", [Button("No Colour", () => setColor()), Divider(), ...WS_COLORS.map((c) => Button(c, () => setColor(c)))]);
@@ -1589,7 +1614,7 @@ function rowMenu(entry) {
   const items = [
     // First the two items that change only this panel. Only a session with a name can be pinned: the name is the
     // key of the pin.
-    ...(PIN_NAME.test(entry().sessName) ? [Button(() => (entry().pinned ? "Unpin" : "Pin to Top"), () => togglePin(entry()))] : []),
+    ...(PIN_NAME.test(pinKey(entry())) ? [Button(() => (entry().pinned ? "Unpin" : "Pin to Top"), () => togglePin(entry()))] : []),
     Button(() => (openInfo()[entry().rowId] ? "Hide Details" : "Show Details"), () => flip(openInfo, setOpenInfo, entry().rowId)),
     Divider(),
     // A plain click on the row goes to the session, so the menu has no item for it. The name comes first: it is
@@ -1674,6 +1699,16 @@ function detailRow(entry) {
     VStack({ spacing: 4 }, [
       ForEach({ items: () => entry().warns, key: (l) => l.id }, (l) =>
         HStack({ spacing: 0 }, [Text(() => l().value).font(11.5).weight("medium").color(WARN_INK).lineLimit(2).truncation("tail"), Spacer()])),
+      ...(entry().send ? [HStack({ spacing: 6 }, [
+        cell(Text("message").font(10).color(META), 72, "leading"),
+        // Enter types the text into the session's tab and submits it, only while the session is idle (sendCommand).
+        // Line breaks become spaces: a line break would submit early.
+        TextField("", {
+          placeholder: "Message to " + entry().send.name + " (sent only when idle)",
+          autofocus: false,
+          onSubmit: (t) => sendCommand(entry().send.row, String(t ?? "").replace(/\s+/g, " ").trim().slice(0, 2000)),
+        }),
+      ]).paddingBottom(4)] : []),
       ForEach({ items: () => entry().lines, key: (l) => l.id }, (l) =>
         HStack({ spacing: 0, alignment: "top" }, [
           cell(Text(() => l().label).font(10).color(META), 72, "leading").paddingTop(1.5),
@@ -1682,7 +1717,7 @@ function detailRow(entry) {
             : Text(() => l().value).font(11.5).color(VALUE_INK).lineLimit(3).truncation("tail"),
           Spacer(),
           // The resume line has its own Copy button: the command is too long to read whole, and the menu item is hidden.
-          ...(l().id === "resume" ? [Text("Copy").font(10.5).weight("medium").color(BLUE_TEXT).paddingLeading(6).onTap(() => clipboard.write(l().value))] : []),
+          ...(/^(resume|brief)$/.test(l().id) ? [Text("Copy").font(10.5).weight("medium").color(BLUE_TEXT).paddingLeading(6).onTap(() => clipboard.write(l().value))] : []),
         ]).paddingTop(() => (l().gap ? 8 : 0))),  // 12 pt read as holes around one-line groups
     ])
       .paddingHorizontal(10).paddingVertical(8)

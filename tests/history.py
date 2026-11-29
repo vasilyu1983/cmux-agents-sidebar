@@ -521,6 +521,7 @@ os.environ["HOME"] = box
 ended_home = tempfile.mkdtemp()
 os.environ["HOME"] = ended_home
 watcher.TABS_FILE = os.path.join(ended_home, "tabs.json")
+watcher.STARTS_FILE, watcher.CACHE = os.path.join(ended_home, "starts.json"), None
 os.makedirs(os.path.join(ended_home, ".cache", "cmux-agents"))
 os.makedirs(os.path.join(ended_home, ".cmuxterm"))
 SID_A, SID_B = "aaaaaaaa-0000-0000-0000-000000000001", "bbbbbbbb-0000-0000-0000-000000000002"
@@ -537,9 +538,9 @@ watcher.FOLDERS[SID_A], watcher.SESSION_HOMES[SID_A] = "/src/api", "/x/.claude"
 watcher.ended_tabs(tabs, {"S1"}, [("S1", SID_A, "api-3f", "idle", [])])
 found = watcher.ended_tabs(tabs, {"S4"}, [])
 check("a session that closed keeps its name, id, title, folder and Claude Code folder from the last live pass",
-      found.get("S1") == ("api-3f", SID_A, "Bricks lead lanes", "/src/api", "/x/.claude"))
+      found.get("S1") == ("api-3f", SID_A, "Bricks lead lanes", "/src/api", "/x/.claude", "/src/api", ""))
 check("a tab with no entry takes the name from its old label and the session from the cmux record",
-      found.get("S2") == ("api-7a", SID_B, "Docs cleanup", "/src/app", "/x/.claude-work"))
+      found.get("S2") == ("api-7a", SID_B, "Docs cleanup", "/src/app", "/x/.claude-work", "/src/app", ""))
 check("a tab that never had a session, runs one now, or has a bracket title of its own gets no ended label",
       not {"S3", "S4", "S5"} & set(found))
 check("the tab file keeps ids, names and paths only, readable by the owner only",
@@ -551,14 +552,40 @@ check("a tab that the owner renamed is let go", "S1" not in watcher.ended_tabs(r
 check("an ended label is read back as the same name", watcher.ENDED_SOURCE.match("[api-3f ended] Bricks").group(1) == "api-3f")
 check("the panel part of an ended tab has its session, title and folders, and no separator of the description",
       watcher.ended_part("S2", SID_B, "Docs | cleanup", "/src/app", "/x/.claude-work")
-      == f"S2: ended · sess {SID_B} · title Docs - cleanup · dir /src/app · home /x/.claude-work")
+      == f"S2: ended · sess {SID_B} · title Docs - cleanup · dir /src/app · home /x/.claude-work · safe")
+check("an ended tab whose lane folder was deleted names that folder as gone, with its brief",
+      watcher.ended_part("S2", SID_B, "", "/src", "/x/.claude", "/src/lane", "/src/b.md")
+      == f"S2: ended · sess {SID_B} · dir /src · home /x/.claude · last /src/lane · brief /src/b.md · gone · safe")
 # The tab moved into a lane clone (/src/app) that was later deleted; "claude --resume" finds the session only from
 # the folder it started in, which the transcript records.
 os.makedirs(os.path.join(ended_home, ".claude", "projects", "-src"), exist_ok=True)
 with open(os.path.join(ended_home, ".claude", "projects", "-src", f"{SID_B}.jsonl"), "w") as fh:
-    fh.write('{"type":"summary"}\n{"type":"user","cwd":"/src","sessionId":"x"}\n{"type":"user","cwd":"/src/app"}\n')
+    fh.write('{"type":"summary"}\n{"type":"user","cwd":"/src","message":{"role":"user","content":"<command-name>/clear</command-name>"}}\n'
+             '{"type":"user","cwd":"/src","message":{"role":"user","content":[{"type":"text","text":"You are S2. Read and follow /src/briefs/s2.md now"}]}}\n'
+             '{"type":"user","cwd":"/src/app","message":{"role":"user","content":"Read and follow /other.md"}}\n')
 check("the resume folder and Claude Code folder come from the transcript, where the session started",
-      watcher.ended_tabs(tabs, set(), []).get("S2") == ("api-7a", SID_B, "Docs cleanup", "/src", os.path.join(ended_home, ".claude")))
+      watcher.ended_tabs(tabs, set(), []).get("S2") == ("api-7a", SID_B, "Docs cleanup", "/src", os.path.join(ended_home, ".claude"), "/src/app", "/src/briefs/s2.md"))
+watcher.cache_save()
+check("the start folder and brief are kept in a file readable by the owner only, so the next pass reads no transcript",
+      json.load(open(watcher.STARTS_FILE))["starts"][SID_B] == [os.path.join(ended_home, ".claude"), "/src", "/src/briefs/s2.md"]
+      and os.stat(watcher.STARTS_FILE).st_mode & 0o077 == 0)
+# Safe to close: no folder, or a clean checkout whose commits its upstream holds. Anything else keeps the tab.
+git_box = tempfile.mkdtemp()
+def git(*args, cwd=git_box):
+    subprocess.run(["git", *args], cwd=cwd, check=True, capture_output=True,
+                   env={**os.environ, "GIT_AUTHOR_NAME": "t", "GIT_AUTHOR_EMAIL": "t@t", "GIT_COMMITTER_NAME": "t", "GIT_COMMITTER_EMAIL": "t@t"})
+git("init", "-q", "--bare", "up.git")
+git("clone", "-q", "up.git", "clean")
+git("commit", "-q", "--allow-empty", "-m", "a", cwd=os.path.join(git_box, "clean"))
+git("push", "-q", "origin", "HEAD", cwd=os.path.join(git_box, "clean"))
+git("clone", "-q", "up.git", "ahead")
+git("commit", "-q", "--allow-empty", "-m", "b", cwd=os.path.join(git_box, "ahead"))
+git("clone", "-q", "up.git", "dirty")
+open(os.path.join(git_box, "dirty", "new.txt"), "w").close()
+git("init", "-q", "local")
+check("an ended tab is safe to close only when its folder is gone or clean and pushed",
+      [watcher.close_safe(os.path.join(git_box, d)) for d in ("clean", "gone", "ahead", "dirty", "local")] == [True, True, False, False, False]
+      and watcher.close_safe("") is False)
 os.environ["HOME"] = box
 
 print("OK: all history checks passed" if not failed else f"FAILED: {failed} check(s)")
