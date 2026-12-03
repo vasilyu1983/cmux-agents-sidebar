@@ -330,11 +330,13 @@ check("a folder with no setup gives nothing", watcher.setup_inventory(os.path.jo
 
 with contextlib.redirect_stderr(errors):
     names = watcher.claude_names()
+# Outside a git checkout the transcripts decide: the fallback of the overlap check.
+overlaps = watcher.overlap_marks({pid: (info[0], info[6], [watcher.FOLDERS.get(info[6], "")]) for pid, info in names.items()}, time.time())
 check("two sessions that edited one file in the last 6 hours overlap on it, an older edit does not",
-      "overlap 1" in names[101][3] and "overlap 1" in names[102][3]
+      "overlap 1" in overlaps[101] and "overlap 1" in overlaps[102]
       and watcher.INSIDE[SID].get("fo") == [["app.py", "web-9c"]] and watcher.INSIDE[OTHER].get("fo") == [["app.py", "api-3f"]])
 check("an overlap names each file with the other session, for the pill hover and the details",
-      "with app.py ↔ web-9c" in names[101][3] and "with app.py ↔ api-3f" in names[102][3])
+      "with app.py ↔ web-9c" in overlaps[101] and "with app.py ↔ api-3f" in overlaps[102])
 # Separators of the description and of the field go; a pair with an empty side and a repeat go; 3 pairs at most.
 check("the overlap pairs are clean, unique and 3 at most",
       watcher.overlap_with([("/a/app.py", "web-9c"), ("/b/app.py", "web-9c"), ("/x/a|b;c↔d.py", "n·x"), ("/y/z.py", ""),
@@ -593,6 +595,140 @@ git("init", "-q", "local")
 check("an ended tab is safe to close only when its folder is gone or clean and pushed",
       [watcher.close_safe(os.path.join(git_box, d)) for d in ("clean", "gone", "ahead", "dirty", "local")] == [True, True, False, False, False]
       and watcher.close_safe("") is False)
+
+# The overlap check from git: two clones of one origin and a worktree of the first, each with a live session or tab.
+ov = lambda *parts: os.path.join(git_box, *parts)
+git("clone", "-q", "up.git", "ov-a")
+write(ov("ov-a", "app.py"), "a\n")
+git("add", "app.py", cwd=ov("ov-a"))
+git("commit", "-q", "-m", "app", cwd=ov("ov-a"))
+git("push", "-q", "origin", "HEAD", cwd=ov("ov-a"))
+git("clone", "-q", "up.git", "ov-b")
+git("worktree", "add", "-q", "-b", "ov-w", ov("ov-w"), cwd=ov("ov-a"))
+write(ov("ov-a", "app.py"), "a2\n")  # changed in both clones, by any tool
+write(ov("ov-b", "app.py"), "b2\n")
+write(ov("ov-b", "sub", "new.py"), "")  # new in a clone and in the worktree, not yet committed
+write(ov("ov-w", "sub", "new.py"), "")
+plain = tempfile.mkdtemp()
+people = {1: ("lane-a", "", [ov("ov-a")]), 2: ("lane-b", "", [ov("ov-b", "sub")]), "T3": ("codex tab", "", [ov("ov-w")]),
+          4: ("plain", "", [plain]), 5: ("nowhere", "", [""])}
+watcher.DIRTY.clear()
+check("checkouts of one repository with a path uncommitted in both overlap on it, a folder outside git does not",
+      watcher.overlap_marks(people, time.time()) == {1: ["overlap 1", "with app.py ↔ lane-b"],
+                                                     2: ["overlap 2", "with app.py ↔ lane-a; new.py ↔ codex tab"],
+                                                     "T3": ["overlap 1", "with new.py ↔ lane-b"]})
+git("commit", "-q", "-am", "b", cwd=ov("ov-b"))
+watcher.DIRTY.clear()  # the next pass
+# A checkout's config cannot make the overlap check run a command: git runs with the fsmonitor hook off.
+git("init", "-q", "ov-fs")
+fs_hook, fs_mark = os.path.join(plain, "fsmonitor.sh"), os.path.join(plain, "fsmonitor-ran")
+write(fs_hook, "#!/bin/sh\ntouch '" + fs_mark + "'\n")
+os.chmod(fs_hook, 0o755)
+git("config", "core.fsmonitor", fs_hook, cwd=ov("ov-fs"))
+write(ov("ov-fs", "a.txt"), "x")
+watcher.DIRTY.clear()
+check("the git status of the overlap check runs no fsmonitor command from the checkout's config",
+      watcher.dirty_of(ov("ov-fs")) is not None and not os.path.exists(fs_mark))
+check("a commit ends the overlap in the next pass",
+      watcher.overlap_marks(people, time.time()) == {2: ["overlap 1", "with new.py ↔ codex tab"],
+                                                     "T3": ["overlap 1", "with new.py ↔ lane-b"]})
+# Two sessions in one checkout: git cannot tell them apart, so their transcripts decide while the file is uncommitted.
+now = time.time()
+watcher.EDITS.update({"sid-a": {ov("ov-a", "app.py"): now}, "sid-b": {ov("ov-a", "app.py"): now - 60}})
+same = {11: ("s-a", "sid-a", [ov("ov-a")]), 12: ("s-b", "sid-b", [ov("ov-a")])}
+watcher.DIRTY.clear()
+check("two sessions in one checkout overlap by their transcripts while the file is uncommitted",
+      watcher.overlap_marks(same, now) == {11: ["overlap 1", "with app.py ↔ s-b"], 12: ["overlap 1", "with app.py ↔ s-a"]})
+git("commit", "-q", "-am", "a", cwd=ov("ov-a"))
+watcher.DIRTY.clear()
+check("their transcript overlap ends with the commit, not after 6 hours", watcher.overlap_marks(same, now) == {})
+# git that does not answer in time: the transcript pair stays (the fallback), and no other checkout is asked.
+asked = []
+def stuck(argv, **_limits):
+    asked.append(argv)
+    raise subprocess.TimeoutExpired(argv, watcher.GIT_SECONDS)
+real_run, watcher.run_bounded = watcher.run_bounded, stuck
+watcher.DIRTY.clear()
+with contextlib.redirect_stderr(errors):
+    kept = watcher.overlap_marks({**same, 13: ("s-c", "", [ov("ov-b")])}, now)
+watcher.run_bounded = real_run
+check("when git gives no answer in time the transcript overlap stays and git is asked once in the pass",
+      kept == {11: ["overlap 1", "with app.py ↔ s-b"], 12: ["overlap 1", "with app.py ↔ s-a"]} and len(asked) == 1)
+for sid in ("sid-a", "sid-b"):
+    watcher.EDITS.pop(sid)
+watcher.DIRTY.clear()
+# The bounded runner (SAGT-04): exit code and output; a time limit that kills the whole process group; an output cap.
+check("a bounded run gives the exit code and the output", watcher.run_bounded(["sh", "-c", "echo hi; exit 3"]) == (3, b"hi\n"))
+pid_file, started = os.path.join(plain, "pid"), time.monotonic()
+try:
+    watcher.run_bounded(["sh", "-c", 'sleep 30 & echo $! > "$0"; wait', pid_file], timeout=0.5)
+    timed_out = False
+except subprocess.TimeoutExpired:
+    timed_out = True
+time.sleep(0.3)
+def gone(pid):
+    try:
+        os.kill(pid, 0)
+    except ProcessLookupError:
+        return True
+    return False
+check("a run past its time raises at once and kills its child processes too",
+      timed_out and time.monotonic() - started < 3 and gone(int(open(pid_file).read())))
+try:
+    watcher.run_bounded(["sh", "-c", "yes"], max_output_bytes=1000)
+    capped = False
+except watcher.OutputLimitExceeded:
+    capped = True
+check("a run that prints more than its cap raises, so no cut list is used", capped)
+child = subprocess.Popen(["sleep", "10"], cwd=plain)
+try:
+    check("lsof gives the folder that a tool process runs in", watcher.proc_cwds({child.pid}) == {child.pid: os.path.realpath(plain)})
+finally:
+    child.kill()
+    child.wait()
+# One whole pass (main) with a made-up cmux and ps: two Claude Code sessions in the two clones and a Codex tab in the
+# worktree. The overlap fields reach the description part of each, the Codex tab too.
+e2e_home = tempfile.mkdtemp()
+saved = (os.environ["HOME"], watcher.TABS_FILE, watcher.STARTS_FILE, watcher.CACHE, watcher.run)
+os.environ["HOME"] = e2e_home
+watcher.TABS_FILE, watcher.STARTS_FILE, watcher.CACHE = os.path.join(e2e_home, "tabs.json"), os.path.join(e2e_home, "starts.json"), None
+write(ov("ov-a", "app.py"), "x\n")
+write(ov("ov-b", "app.py"), "y\n")
+for pid, name, sid, folder in ((201, "main-a1", "aaaaaaaa" + SID[8:], ov("ov-a")), (202, "main-b2", "bbbbbbbb" + SID[8:], ov("ov-b"))):
+    write(os.path.join(e2e_home, ".claude", "sessions", f"{pid}.json"),
+          json.dumps({"name": name, "pid": pid, "sessionId": sid, "cwd": folder, "status": "busy"}))
+tab_id = lambda n: f"EEEEEEEE-0000-0000-0000-00000000000{n}"
+codex = subprocess.Popen(["sleep", "30"], cwd=ov("ov-w"))
+ps_text = "\n".join([f"201 ttys001 claude CMUX_SURFACE_ID={tab_id(1)}", f"202 ttys002 claude CMUX_SURFACE_ID={tab_id(2)}",
+                     f"{codex.pid} ttys003 codex CMUX_SURFACE_ID={tab_id(3)}"])
+e2e_tree = {"windows": [{"ref": "workspace:1", "description": "/work", "panes": [
+    {"ref": f"surface:{n}", "id": tab_id(n), "title": f"t{n}"} for n in (1, 2, 3)]}]}
+described = []
+class Ran:
+    def __init__(self, out=""):
+        self.returncode, self.stdout, self.stderr = 0, out, ""
+def fake_run(args):
+    if args[:2] == ["cmux", "tree"]:
+        return Ran(json.dumps(e2e_tree))
+    if args[0] == "ps":
+        return Ran(ps_text)
+    if "set-description" in args:
+        described.append(args[-1])
+    return Ran("{}")
+watcher.run = fake_run
+watcher.DIRTY.clear()
+try:
+    with contextlib.redirect_stderr(errors), contextlib.redirect_stdout(io.StringIO()):
+        watcher.main()
+finally:
+    codex.kill()
+    codex.wait()
+    os.environ["HOME"], watcher.TABS_FILE, watcher.STARTS_FILE, watcher.CACHE, watcher.run = saved
+parts = {part.split(": ", 1)[0]: part for part in (described[-1].split(" | ") if described else [])}
+check("a whole pass puts the git overlap on both sessions and on the Codex tab",
+      "overlap 1 · with app.py ↔ main-b2" in parts.get("main-a1", "")
+      and "overlap 2 · with app.py ↔ main-a1; new.py ↔ codex tab" in parts.get("main-b2", "")
+      and "overlap 1 · with new.py ↔ main-b2" in parts.get(tab_id(3), ""))
 # Antigravity session reader: screen cancel line, model label, SQLite summaries + subagents, JSONL transcript, hive_agent.
 check("esc to cancel at the bottom of the screen reads as working",
       watcher.screen_state("done\nesc to cancel   auto · Gemini 4 Neon") == "working")

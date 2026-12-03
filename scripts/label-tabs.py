@@ -31,6 +31,8 @@ import glob
 import json
 import os
 import re
+import selectors
+import signal
 import sqlite3
 import subprocess
 import sys
@@ -123,6 +125,12 @@ SESSION_TITLES = {}  # session id -> the title of the session, for the names on 
 KINDS = ("tool results", "your messages", "replies", "thinking", "attachments")  # parts of the context, in this order
 EDIT_TOOLS = ("Edit", "Write", "NotebookEdit")
 OVERLAP_SECONDS = 6 * 3600  # two sessions that edited one file in this time overlap on it
+GIT_SECONDS = 3  # one git or lsof call of the overlap check; past it the call's process group is killed
+GIT_BYTES = 1 << 20  # a git status longer than this counts as unknown, never as a cut list
+GIT_CHECKOUTS = 16  # checkouts read with git status in one pass at most
+DIRTY = {}  # checkout top folder -> (repository id, {uncommitted path relative to the top}) or None, for one pass
+# Tools whose tab takes part in the overlap check by the folder its process runs in.
+OVERLAP_TOOLS = SCREEN_TOOLS + tuple(command for _id, command, _folder, _label in EXTRA_TOOLS)
 SILENT_SECONDS = 10 * 60  # a subagent that is not finished and wrote no line for this time is silent
 SILENT_MAX = 2 * 3600  # after this time the subagent was stopped, not stuck: it gets no mark
 LOOP_RUN = 5  # this many failed tool results in a row give the "loop" field
@@ -673,10 +681,6 @@ def claude_names():
         if len(group) > 1:
             for fields in group.values():
                 fields.append("dup")
-    for pid, shared in file_overlaps({pid: (info[0], info[6]) for pid, info in names.items()}, time.time()).items():
-        names[pid][3].append(f"overlap {len({path for path, _other in shared})}")
-        names[pid][3].extend(overlap_with(shared))
-        INSIDE.setdefault(names[pid][6], {})["fo"] = [[clean(os.path.basename(path), 60), other] for path, other in shared[:5]]
     return names
 
 
@@ -693,6 +697,171 @@ def file_overlaps(sessions, now):
         if shared:
             found[pid] = [(path, other) for _at, path, other in sorted(shared, key=lambda item: (-item[0], item[1]))]
     return found
+
+
+# run_bounded is adapted from SAGT-04, saphan-agent@3ff7c7e:src/saphan_agent/capture.py, under this licence:
+# MIT License
+#
+# Copyright (c) 2026 Saphan
+#
+# Permission is hereby granted, free of charge, to any person obtaining a copy
+# of this software and associated documentation files (the "Software"), to deal
+# in the Software without restriction, including without limitation the rights
+# to use, copy, modify, merge, publish, distribute, sublicense, and/or sell
+# copies of the Software, and to permit persons to whom the Software is
+# furnished to do so, subject to the following conditions:
+#
+# The above copyright notice and this permission notice shall be included in all
+# copies or substantial portions of the Software.
+#
+# THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR
+# IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY,
+# FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL THE
+# AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER
+# LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
+# OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
+# SOFTWARE.
+class OutputLimitExceeded(Exception):
+    pass
+
+
+def run_bounded(argv, timeout=GIT_SECONDS, max_output_bytes=GIT_BYTES):
+    """(exit code, output bytes) of a command that reads no input; its error output is dropped. Past `timeout`
+    seconds it raises subprocess.TimeoutExpired, past `max_output_bytes` OutputLimitExceeded, and either way it
+    kills the command's whole process group, so a stuck git (a lock, a network folder) leaves nothing behind.
+    Changed from the original: no input to feed, no cwd argument."""
+    process = subprocess.Popen(argv, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL,
+                               start_new_session=True)
+    output, finished = bytearray(), False
+    deadline = time.monotonic() + timeout
+    try:
+        with selectors.DefaultSelector() as selector:
+            selector.register(process.stdout, selectors.EVENT_READ)
+            while selector.get_map():
+                remaining = deadline - time.monotonic()
+                if remaining <= 0:
+                    raise subprocess.TimeoutExpired(argv, timeout)
+                for _key, _events in selector.select(remaining):
+                    chunk = os.read(process.stdout.fileno(), max_output_bytes - len(output) + 1)
+                    if not chunk:
+                        selector.unregister(process.stdout)
+                    else:
+                        output.extend(chunk)
+                        if len(output) > max_output_bytes:
+                            raise OutputLimitExceeded(argv[0])
+        returncode = process.wait(timeout=max(deadline - time.monotonic(), 0.001))
+        finished = True
+        return returncode, bytes(output)
+    finally:
+        if not finished:
+            try:
+                os.killpg(process.pid, signal.SIGKILL)
+            except ProcessLookupError:
+                pass
+            process.wait()
+        process.stdout.close()
+
+
+def checkout_of(folder):
+    """The top folder of the git checkout that holds `folder`: the nearest folder upward with a ".git" entry (a file
+    in a worktree or a submodule). "" outside a checkout. Runs no git."""
+    folder = os.path.realpath(folder)
+    while not os.path.exists(os.path.join(folder, ".git")):
+        if os.path.dirname(folder) == folder:
+            return ""
+        folder = os.path.dirname(folder)
+    return folder
+
+
+def dirty_of(top):
+    """(repository id, {path relative to `top`}) of the uncommitted files of one checkout: changed, staged, deleted
+    and untracked; ignored files are left out. The id is the origin URL, else the shared git folder, so the worktrees
+    and the clones of one repository share it. None when git fails, takes longer than GIT_SECONDS or prints more
+    than GIT_BYTES (a cut list could hide an overlap), and for each checkout past GIT_CHECKOUTS in a pass. Asked once
+    per checkout and pass, so a commit clears its files in the next pass. After a timeout no other checkout is
+    asked in this pass: the key None marks it."""
+    if top in DIRTY:
+        return DIRTY[top]
+    DIRTY[top] = None
+    if None in DIRTY or len(DIRTY) > GIT_CHECKOUTS:
+        return None
+    # The checkout's own config must not run a command: git status would start its core.fsmonitor hook.
+    git = ["git", "-c", "core.fsmonitor=false", "--no-optional-locks", "-C", top]
+    try:
+        code, out = run_bounded(git + ["status", "--porcelain=v1", "-z", "--no-renames", "--untracked-files=all"])
+        _code, repo = run_bounded(git + ["config", "--get", "remote.origin.url"])
+        if not repo.strip():
+            _code, repo = run_bounded(git + ["rev-parse", "--path-format=absolute", "--git-common-dir"])
+    except subprocess.TimeoutExpired:
+        DIRTY[None] = None
+        print(f"label-tabs: git in {top}: no answer in {GIT_SECONDS} s; overlaps from transcripts only", file=sys.stderr)
+        return None
+    except (OSError, OutputLimitExceeded) as err:
+        print(f"label-tabs: git in {top}: {type(err).__name__}; overlaps from transcripts only", file=sys.stderr)
+        return None
+    if code == 0 and repo.strip():
+        DIRTY[top] = (repo.strip().decode(errors="replace"),
+                      {entry[3:].decode(errors="surrogateescape") for entry in out.split(b"\0") if len(entry) > 3})
+    return DIRTY[top]
+
+
+def proc_cwds(pids):
+    """pid -> the folder that the process runs in, from one lsof call; {} when lsof fails."""
+    if not pids:
+        return {}
+    try:
+        _code, out = run_bounded(["lsof", "-a", "-d", "cwd", "-Fn", "-p", ",".join(map(str, sorted(pids)))],
+                                 max_output_bytes=64 * 1024)
+    except (OSError, subprocess.TimeoutExpired, OutputLimitExceeded) as err:
+        print(f"label-tabs: lsof: {type(err).__name__}", file=sys.stderr)
+        return {}
+    found, pid = {}, None
+    for line in out.decode(errors="surrogateescape").splitlines():
+        if line[:1] == "p" and line[1:].isdigit():
+            pid = int(line[1:])
+        elif line[:2] == "n/" and pid in pids:
+            found[pid] = line[1:]
+    return found
+
+
+def overlap_marks(people, now):
+    """id -> ["overlap 2", "with app.py ↔ web-9c; ..."] for each live session or tool tab with a file that another one
+    also changes; a session's hive data gets the pairs as INSIDE[sid]["fo"]. people: id -> (name, session id or "",
+    [folders it works in]).
+    Git: two checkouts of one repository (worktrees, or clones of one origin) with the same path uncommitted in both.
+    This sees every tool, Bash edits too, and ends when either side commits. Git ties a change to a checkout, not to a
+    session, so inside one checkout the transcripts decide: Claude Code sessions that edited one file in the last
+    OVERLAP_SECONDS, kept while git shows the file uncommitted, and kept as they are when the file is outside a
+    checkout or git gave no answer. Two tools that keep no transcript are not compared inside one checkout."""
+    found = {key: [] for key in people}
+    for key, shared in file_overlaps({key: (name, sid) for key, (name, sid, _f) in people.items() if sid}, now).items():
+        for path, other in shared:
+            real = os.path.realpath(path)
+            top = checkout_of(os.path.dirname(real))
+            state = dirty_of(top) if top else None
+            if state is None or os.path.relpath(real, top) in state[1]:
+                found[key].append((real, other))
+    tops = {}  # id -> {checkout top: (repository id, uncommitted paths)}
+    for key, (_name, _sid, folders) in people.items():
+        for folder in folders:
+            top = checkout_of(folder) if folder.startswith("/") else ""
+            state = dirty_of(top) if top else None
+            if state:
+                tops.setdefault(key, {})[top] = state
+    for key, mine in tops.items():
+        for other, theirs in tops.items():
+            for top, (repo, dirty) in mine.items():
+                for top2, (repo2, dirty2) in theirs.items():
+                    if other != key and top2 != top and repo2 == repo:
+                        found[key] += [(os.path.join(top, path), people[other][0]) for path in sorted(dirty & dirty2)]
+    marks = {}
+    for key, pairs in found.items():
+        pairs = list(dict.fromkeys(pairs))
+        if pairs:
+            marks[key] = [f"overlap {len({path for path, _other in pairs})}"] + overlap_with(pairs)
+            if people[key][1]:
+                INSIDE.setdefault(people[key][1], {})["fo"] = [[clean(os.path.basename(path), 60), other] for path, other in pairs[:5]]
+    return marks
 
 
 def overlap_with(shared):
@@ -2141,6 +2310,8 @@ def main():
     agy_pids = {}  # surface id -> pid of a live agy process
     codex_tabs = {}  # Codex folder -> surface ids of the tabs that run Codex with it (a wrapper and its program share one)
     tab_profiles = {}  # surface id -> the start profile of the tool in that tab ("sandbox")
+    tool_tabs = {}  # surface id -> (tool, pid) of the first process of an OVERLAP_TOOLS tool in that tab
+    part_fields = {}  # pid (Claude Code) or surface id (Antigravity) -> the fields of its part, which overlaps extend
     for line in run(["ps", "eww", "-ax", "-o", "pid=,tty=,command="]).stdout.splitlines():
         board_runs = board_runs or "cmux/scripts/dock-open-prs.sh" in line
         surface = SURFACE_ENV.search(line)
@@ -2157,6 +2328,9 @@ def main():
             screen_keys.add(key)
         if programs[0] == "agy":
             agy_pids[key] = pid
+        tool = next((tool for program in programs for tool in OVERLAP_TOOLS if program == tool or program.startswith(tool + "-")), "")
+        if tool and key not in tool_tabs:
+            tool_tabs[key] = (tool, pid)
         if any(program == "codex" or program.startswith("codex-") for program in programs):
             # The Codex folder of the tab: its CODEX_HOME, else the usual folder.
             named = CODEX_ENV.search(line)
@@ -2177,7 +2351,9 @@ def main():
             # The session id (to match a tab with /resume, and the key of a pin) and the brief it started from.
             fields += ([f"sess {sid}"] if re.fullmatch(SESSION_ID, sid or "") else []) + path_fields([("brief", transcript_start(sid)[2] if sid else "")])
             if fields and key in by_id:
-                models.setdefault(by_id[key][2], []).append(f"{name}: " + " · ".join(fields))
+                # Joined into text after the overlap check, which adds to the fields.
+                models.setdefault(by_id[key][2], []).append((f"{name}: ", fields))
+                part_fields[pid] = fields
             labels[key] = f"[{name} !]" if waits else f"[{name} ?]" if stalled else f"[{name}]"
             if waits and key in by_id:
                 waiting.setdefault(by_id[key][2], []).append(f"{name} {waits}")
@@ -2200,18 +2376,34 @@ def main():
             SESSION_TITLES[cid] = title
         live.append((key, name, waits, stalled, fields, status, since))
         past.append((key, cid, name, status, fields))
-        models.setdefault(by_id[key][2], []).append(f"{key}: " + " · ".join(fields))
+        models.setdefault(by_id[key][2], []).append((f"{key}: ", fields))
+        part_fields[key] = fields
         labels[key] = f"[{name} !]" if waits else f"[{name} ?]" if stalled else f"[{name}]"
         if waits:
             waiting.setdefault(by_id[key][2], []).append(f"{name} {waits}")
     codex = codex_marks(codex_tabs, set(labels))
+    # Overlaps of every live Claude Code session (also outside a tab), Antigravity session and other tool tab, by the
+    # folders each one works in: a Claude Code session also by the folders of the files it edited lately.
+    now = time.time()
+    people = {pid: (name, sid, [FOLDERS.get(sid, "")] + [os.path.dirname(path) for path, at in EDITS.get(sid, {}).items()
+                                                        if at >= now - OVERLAP_SECONDS])
+              for pid, (name, *_rest, sid) in names.items()}
+    for key, cid, name, *_rest, folder, _title in agy_live:
+        people[key] = (name, cid, [folder])
+    tool_tabs = {key: tool_pid for key, tool_pid in tool_tabs.items() if key not in labels and key in by_id}
+    cwds = proc_cwds({pid for _tool, pid in tool_tabs.values()})
+    for key, (tool, pid) in tool_tabs.items():
+        people[key] = (f"{tool} tab", "", [cwds.get(pid, "")])
+    marks = overlap_marks(people, now)
+    for key, fields in part_fields.items():
+        fields.extend(marks.get(key, []))
     # One part per tab: the panel keeps only the last part of one name.
-    for key in sorted((set(states) - agy_keys) | {key for key in codex if key in by_id and by_id[key][2]}):
+    for key in sorted((set(states) - agy_keys) | {key for key in set(codex) | (set(tool_tabs) & set(marks)) if key in by_id and by_id[key][2]}):
         screen_fields = [f"screen {states[key]}"] if key in states else []
         if key in agy_pids and key in states:
             screen_fields.append(f"state {SCREEN_HIVE[states[key]]}")
         fields = screen_fields + codex.get(key, []) + (
-            [f"profile {tab_profiles[key]}"] if key in tab_profiles else [])
+            [f"profile {tab_profiles[key]}"] if key in tab_profiles else []) + (marks.get(key, []) if key in tool_tabs else [])
         models.setdefault(by_id[key][2], []).append(f"{key}: " + " · ".join(fields))
     # A tab whose session has gone: one part with its session id, title, folder and account, for the panel.
     ended = ended_tabs(by_id, set(labels) | screen_keys | set().union(*codex_tabs.values()), past)
@@ -2219,6 +2411,8 @@ def main():
         if by_id[key][2]:
             models.setdefault(by_id[key][2], []).append(ended_part(key, sid, title, folder, home, last, brief))
     cache_save()
+    models = {space: [part if isinstance(part, str) else part[0] + " · ".join(part[1]) for part in parts]
+              for space, parts in models.items()}
     set_models(tree, models, strip_segments(board_runs))
     set_needs_you({workspace: ", ".join(sorted(items))[:120] for workspace, items in waiting.items()})
 
