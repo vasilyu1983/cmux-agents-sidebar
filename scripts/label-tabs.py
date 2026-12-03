@@ -1654,7 +1654,7 @@ def next_step(text):
     step = clean(re.sub(r"[`*_]", "", found[-1]), 70)
     span = CMD_SPAN.search(found[-1]) if re.match(r"(you|owner)\b", step, re.I) else None
     cmd = span.group(1) if span else ""
-    if len(cmd) > 300 or re.search(r"[|·\x00-\x1f\x7f]", cmd) or SECRET_LIKE.search(cmd):
+    if len(cmd) > 300 or clean(cmd, 300) != cmd or SECRET_LIKE.search(cmd):
         cmd = ""
     return step, cmd
 

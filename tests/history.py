@@ -230,7 +230,8 @@ check("a span that looks like a secret gives no cmd",
       watcher.next_step("Next: you run `export SAMPLE_TOKEN=abc`")[1] == ""
       and watcher.next_step("Next: you run `curl -H sample:QUJDREVGR0hJSktMTU5PUFFSU1RVVldYWVo0`")[1] == "")
 check("a span with a description separator gives no cmd: a changed command must not reach Copy",
-      watcher.next_step("Next: you run `git log | head`")[1] == "")
+      watcher.next_step("Next: you run `gh pr list | head`")[1] == ""
+      and watcher.next_step("Next: you run ` make sample `")[1] == "")
 check("a Next line that does not name the owner gives no cmd", watcher.next_step("Next: the lead runs `make check`")[1] == "")
 check("a cmd field is not taken for the model of the hive agent", watcher.hive_agent(["cmd make check"]) == {"k": "claude"})
 check("a Codex figure reaches the hive agent as x and z, not as the model",
