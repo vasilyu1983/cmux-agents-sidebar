@@ -1051,6 +1051,7 @@ check("NEEDS YOU holds a dialog wait and a \"Next: you ...\" wait, longest wait 
 check("a run card copies its exact command and runs nothing; a cut step without one has no Copy", () => {
   const copy = (n) => subtree(cardOf(n)).filter((x) => x.props.text === "Copy");
   must(copy("e-run").length === 1, "the run card with a cmd field has no Copy button");
+  must(copy("e-run")[0].props.help === "copies: gh pr merge 7", "the Copy hover does not show the exact command: " + JSON.stringify(copy("e-run")[0].props.help));
   must(copy("e-cut").length === 0 && copy("e-decide").length === 0 && copy("e-ask").length === 0, "a card without an exact command has a Copy button");
   const before = cmuxCalls().length;
   tap(copy("e-run")[0]);
@@ -1077,6 +1078,9 @@ check("the view by state shows a step for the owner in NEEDS YOU only; a card th
   must(copy.length === 1, "the card did not gain Copy when its step became run");
   tap(copy[0]);
   must(clipboard[clipboard.length - 1] === "make release", "Copy wrote " + JSON.stringify(clipboard[clipboard.length - 1]));
+  // A line end inside the command would run it on paste: no Copy then.
+  ctx.__setData("workspaces", JSON.stringify(ownerData({ "e-run": "next you run the merge command · cmd gh pr merge 7\nrm -rf x" })));
+  must(subtree(cardOf("e-run")).filter((x) => x.props.text === "Copy").length === 0, "a command with a line end has a Copy button");
   ctx.__setData("workspaces", JSON.stringify(workspaces));
 });
 // A workspace that began with no description: label-tabs.py left only its own parts there, so the text starts

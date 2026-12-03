@@ -663,7 +663,8 @@ const view = computed(() => {
         // copies that exact command; without one it has no Copy button.
         owed,
         tag: sess.look === "needs_input" ? "asked" : owed ? stepTag(sess.next) : "",
-        copyStep: owed ? sess.cmd ?? "" : "",
+        // A command with a control character (a line end would run it on paste) gets no Copy: fail closed.
+        copyStep: owed && !/[\x00-\x1f\x7f]/.test(sess.cmd ?? "") ? sess.cmd ?? "" : "",
         // Why the session waits, and its context share when that is 80% or more (the row shows it in red).
         wait: agentsWait ? "agents running" : sess.look === "needs_input" ? sess.wait ?? "" : "",
         // The menu of the row is built with it, so the key also carries the files of "Open config".
@@ -1917,7 +1918,8 @@ function agentRow(entry) {
       .color(() => (need().includes("no auto-approve") ? ORANGE : META)),
     Spacer(),
     optional("copy", () => entry().tag === "run" && Boolean(entry().copyStep), () => Text("Copy").font(10.5).weight("medium").color(BLUE_TEXT).paddingLeading(6)
-      .onTap(() => clipboard.write(entry().copyStep))),
+      // The hover shows the exact text that Copy writes, so the owner sees the whole command before pasting it.
+      .help(() => "copies: " + entry().copyStep).onTap(() => clipboard.write(entry().copyStep))),
   ])] : [];
   return card(entry, HStack({ spacing: 6 }, [gutter(entry), VStack({ spacing: 4 }, [
     titleLine(entry),
