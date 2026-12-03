@@ -92,7 +92,7 @@ SHARED_BRANCHES = {"main", "master", "dev", "develop", "trunk"}  # two sessions 
 NEXT_LINE = re.compile(r"^[\s*_`>-]{0,6}Next:[\s*_`]{0,4}(.+)$", re.M)
 CMD_SPAN = re.compile(r"`([^`]+)`")  # the first backtick span of a Next line: the command that the owner runs
 # A span that looks like a secret gives no "cmd" field: the field also lands in cmux's session file, which others can read.
-SECRET_LIKE = re.compile(r"token|secret|passw(?:or)?d|api_key|key=|(?<![A-Za-z0-9])sk-|ghp_|github_pat_|glpat-|xox[bp]-|bearer |AKIA", re.I)
+SECRET_LIKE = re.compile(r"token|secret|passw(?:or)?d|api[-_ ]?key|authorization|key=|(?<![A-Za-z0-9])sk-|ghp_|github_pat_|glpat-|xox[bp]-|bearer |AKIA", re.I)
 # A run of 32 or more base64 characters, except a git commit id (7 to 40 lowercase hex characters, the whole run),
 # so a merge command with --match-head-commit keeps its Copy button. Case matters here, unlike above.
 SECRET_RUN = re.compile(r"(?<![A-Za-z0-9+/=])(?![0-9a-f]{7,40}(?![A-Za-z0-9+/=]))[A-Za-z0-9+/=]{32,}")

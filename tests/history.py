@@ -238,6 +238,9 @@ check("sk- counts only at a word start: task-1 keeps its cmd, sk-sample does not
       watcher.next_step("Next: you run `make task-1`")[1] == "make task-1"
       and watcher.next_step("Next: you run `export X=sk-sample1`")[1] == ""
       and watcher.next_step("Next: you run `export X=MY_sk-sample1`")[1] == "")
+check("an API key header gives no cmd, even with a commit-id-like value",
+      watcher.next_step("Next: you run `curl -H 'X-Api-Key: " + "0123456789abcdef" * 2 + "' host`")[1] == ""
+      and watcher.next_step("Next: you run `curl -H 'DD-API-KEY: 0123abcd' host`")[1] == "")
 check("GitLab and Slack tokens and a Bearer header give no cmd",
       all(watcher.next_step(f"Next: you run `{span}`")[1] == "" for span in
           ("git clone https://u:glpat-sample1@host/x", "send xoxb-sample1", "send xoxp-sample1", "curl -H 'Authorization: Bearer sample1' host")))
