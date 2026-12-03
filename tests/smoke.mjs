@@ -262,6 +262,21 @@ check("a waiting session shows in the top block and in its workspace, in the sam
   must(why.length === 2 && why.every((n) => n.props.color === ORANGE && n.props.font === 11), "no orange \"asked · permission\" on both rows");
   must(reachable().some((n) => n.props.borderColor === "#FF9F0A73"), "no orange border on the waiting card");
 });
+// The copy in the NEEDS YOU block is a card: a third line says how long it waited and the owner's step, so the
+// wait is seen without the details; the row in its workspace stays two lines.
+check("a NEEDS YOU card shows the wait and the step; from 10 minutes it says no auto-approve", () => {
+  const line = () => withText((t) => t.startsWith("waiting "));
+  must(line().length === 1 && line()[0].props.text === "waiting 5m · allow or deny in its tab", "no card line: " + line().map((n) => n.props.text).join(" | "));
+  must(line()[0].props.color === META && line()[0].props.help === "waiting 5m · allow or deny in its tab", "the card line is not quiet or has no full text on hover");
+  must(!textOf().includes("no auto-approve"), "the cue shows before 10 minutes");
+  ctx.__setData("clock", JSON.stringify({ epoch: EPOCH + 300 }));
+  must(line().length === 1 && line()[0].props.text === "waiting 10m · no auto-approve · allow or deny in its tab" && line()[0].props.color === ORANGE, "no orange cue at 10 minutes");
+  ctx.__setData("clock", JSON.stringify({ epoch: EPOCH }));
+  // The NEEDS YOU section of the view by state shows the same card.
+  tap(withText((t) => t === "By state")[0]);
+  must(line().length === 1, "no card line in the NEEDS YOU section by state");
+  tap(withText((t) => t === "Sessions")[0]);
+});
 check("the title splits into the name and a dim rest", () => {
   const name = withText((t) => t === "[lead-1]")[0];
   must(name.props.font === 11.5 && name.props.weight === "semibold", "name is not 11.5 semibold");
@@ -1074,7 +1089,13 @@ check("a row that waits on a permission prompt has no Approve item", () => {
     description: ["/work/bare", "@home: " + HOME, "b-ask: sonnet · waits permission prompt"].join(" | "),
     tabs: [tab(1, "[b-ask] t", { id: B(1) })], agents: [agent("b-ask", B(1), "needs_input", "claude")], prs: [],
   }]));
-  must(withText((t) => /approve/i.test(t)).length === 0, "an Approve item shows");
+  // The only "approve" text is the cue that the panel approves nothing; past 10 minutes it shows, and still no item.
+  const approveText = () => withText((t) => /approve/i.test(t.replace(/no auto-approve/g, "")));
+  must(approveText().length === 0, "an Approve item shows");
+  ctx.__setData("clock", JSON.stringify({ epoch: EPOCH + 600 }));
+  must(withText((t) => t === "waiting 15m · no auto-approve · allow or deny in its tab").length === 1, "no no-auto-approve cue past 10 minutes");
+  must(approveText().length === 0, "an Approve item shows past 10 minutes");
+  ctx.__setData("clock", JSON.stringify({ epoch: EPOCH }));
 });
 // Send /compact cannot be undone, so it asks first; the Close Tab item says when a session is busy or cannot come back.
 check("Send /compact asks first and Close Tab names a busy or non-resumable session", () => {

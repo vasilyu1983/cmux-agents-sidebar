@@ -635,6 +635,9 @@ const view = computed(() => {
         safe: Boolean(sess.ended && sess.safe),
         // A message box in the details: only for a live session of a tool that takes typed text (sendCommand).
         canSend: Boolean(commandsOf(a).send) && !sess.ended && a.status !== "ended",
+        // When the wait began, for a NEEDS YOU card: the state time of cmux for an ask, else the last activity (a menu
+        // read from the screen, where cmux reports no ask).
+        askedAt: sess.look === "needs_input" ? (a.status === "needs_input" && a.sinceEpoch) || a.lastActivityAt || 0 : 0,
         // Why the session waits, and its context share when that is 80% or more (the row shows it in red).
         wait: agentsWait ? "agents running" : sess.look === "needs_input" ? sess.wait ?? "" : "",
         // The menu of the row is built with it, so the key also carries the files of "Open config".
@@ -761,7 +764,7 @@ const view = computed(() => {
     });
     if (rows.length === 0) idle.push(out.pop());
     // A folded group still reports its waiting sessions to the top block.
-    for (const r of rows) if (r.look === "needs_input") waiting.push({ ...r, key: "n:" + r.key });
+    for (const r of rows) if (r.look === "needs_input") waiting.push({ ...r, key: "n:" + r.key, needsCard: true });
     for (const r of rows) flat.push({ ...r, age: epoch - (r.agent.lastActivityAt ?? epoch) });
     // A pinned session shows in the top block, also while its group is folded, and not a second time in the group.
     for (const r of rows) if (isPinned(w, r)) { r.pinned = true; pinned.push({ ...r, key: "p:" + r.key }); }
@@ -787,7 +790,8 @@ const view = computed(() => {
       const rows = flat.filter(test).sort((x, y) => x.age - y.age);
       if (rows.length === 0) continue;
       list.push({ key: "h:state:" + title, kind: "header", needsYou: true, wsTitle: title, wsColor: color, count: rows.length });
-      for (const r of rows) expand(r, list);
+      // A NEEDS YOU row is a card with a third line (agentRow): a key of its own keeps its template fixed.
+      for (const r of rows) expand(title === "NEEDS YOU" ? { ...r, key: "n:" + r.key, needsCard: true } : r, list);
     }
     return { rows: list, chips, accts };
   }
@@ -1860,8 +1864,24 @@ const card = (entry, row) => row
 
 // Every session takes the same two lines. The first: name, title, subagents and time. The second: the state word,
 // the pills, then why it waits, what comes next or the request, and at the end model, context share and cost.
+// The third line of a NEEDS YOU card: how long it has waited and the owner's step. The panel approves nothing, so
+// from 10 minutes on the line also says that a wait is never approved for you, in orange.
+const NEED_CUE_SECS = 600;
+const needText = (r, epoch) => {
+  const waited = r.askedAt ? Math.max(0, epoch - r.askedAt) : -1;
+  return [waited >= 0 ? "waiting " + fmtElapsed(waited) : "", waited >= NEED_CUE_SECS ? "no auto-approve" : "",
+    /permission/.test(r.wait) ? "allow or deny in its tab" : "answer in its tab"].filter(Boolean).join(" · ");
+};
+
 function agentRow(entry) {
   const hot = () => entry().look === "needs_input" || entry().stalled;
+  const need = () => needText(entry(), data.clock()?.epoch ?? 0);
+  // Text only: a tap on the card opens the tab, as on any row; there is no approve target.
+  const needLine = entry().needsCard ? [HStack({ spacing: 0 }, [
+    Text(need).font(11).monospaced().lineLimit(1).truncation("tail").help(need)
+      .color(() => (need().includes("no auto-approve") ? ORANGE : META)),
+    Spacer(),
+  ])] : [];
   return card(entry, HStack({ spacing: 6 }, [gutter(entry), VStack({ spacing: 4 }, [
     titleLine(entry),
     // The texts are plain parts of the line: a text inside a wrapper is cut while the line still has space.
@@ -1881,6 +1901,7 @@ function agentRow(entry) {
         .color(() => (entry().ctxWarm ? "#FFD60A" : CTX_INK)), 27, "trailing").marginLeading(5),
       cell(Text(() => entry().costText).font(10).monospaced().lineLimit(1).color(COST_INK), 49, "trailing").marginLeading(5),
     ]).frame({ minHeight: 16 }),
+    ...needLine,
   ]).paddingVertical(4)]));
 }
 
