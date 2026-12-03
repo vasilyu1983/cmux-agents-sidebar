@@ -229,6 +229,17 @@ check("a span over 300 characters gives no cmd", watcher.next_step("Next: you ru
 check("a span that looks like a secret gives no cmd",
       watcher.next_step("Next: you run `export SAMPLE_TOKEN=abc`")[1] == ""
       and watcher.next_step("Next: you run `curl -H sample:QUJDREVGR0hJSktMTU5PUFFSU1RVVldYWVo0`")[1] == "")
+sha = "0123456789abcdef" * 2 + "01234567"
+check("a git commit id of 40 lowercase hex characters keeps its cmd, a longer hex run does not",
+      watcher.next_step(f"Next: you run `gh pr merge 3 -R sample/repo --merge --match-head-commit {sha}`")[1].endswith(sha)
+      and watcher.next_step(f"Next: you run `echo {sha}abcdef12`")[1] == ""
+      and watcher.next_step(f"Next: you run `echo {sha.upper()}`")[1] == "")
+check("sk- counts only at a word start: task-1 keeps its cmd, sk-sample does not",
+      watcher.next_step("Next: you run `make task-1`")[1] == "make task-1"
+      and watcher.next_step("Next: you run `export X=sk-sample1`")[1] == "")
+check("GitLab and Slack tokens and a Bearer header give no cmd",
+      all(watcher.next_step(f"Next: you run `{span}`")[1] == "" for span in
+          ("git clone https://u:glpat-sample1@host/x", "send xoxb-sample1", "send xoxp-sample1", "curl -H 'Authorization: Bearer sample1' host")))
 check("a span with a description separator gives no cmd: a changed command must not reach Copy",
       watcher.next_step("Next: you run `gh pr list | head`")[1] == ""
       and watcher.next_step("Next: you run ` make sample `")[1] == "")

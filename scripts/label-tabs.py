@@ -92,7 +92,10 @@ SHARED_BRANCHES = {"main", "master", "dev", "develop", "trunk"}  # two sessions 
 NEXT_LINE = re.compile(r"^[\s*_`>-]{0,6}Next:[\s*_`]{0,4}(.+)$", re.M)
 CMD_SPAN = re.compile(r"`([^`]+)`")  # the first backtick span of a Next line: the command that the owner runs
 # A span that looks like a secret gives no "cmd" field: the field also lands in cmux's session file, which others can read.
-SECRET_LIKE = re.compile(r"token|secret|passw(?:or)?d|api_key|key=|sk-|ghp_|github_pat_|AKIA|[A-Za-z0-9+/=]{32,}", re.I)
+SECRET_LIKE = re.compile(r"token|secret|passw(?:or)?d|api_key|key=|\bsk-|ghp_|github_pat_|glpat-|xox[bp]-|bearer |AKIA", re.I)
+# A run of 32 or more base64 characters, except a git commit id (7 to 40 lowercase hex characters, the whole run),
+# so a merge command with --match-head-commit keeps its Copy button. Case matters here, unlike above.
+SECRET_RUN = re.compile(r"(?<![A-Za-z0-9+/=])(?![0-9a-f]{7,40}(?![A-Za-z0-9+/=]))[A-Za-z0-9+/=]{32,}")
 GIT_MARKS = {}  # folder -> (branch, commits that no remote holds), for one pass
 # Tools that publish no session state: their tab gets "screen working|asks|idle" from the last lines on screen.
 # The name is matched against the file name of the process's program ("codex", "codex-..."); the names are not
@@ -1654,7 +1657,7 @@ def next_step(text):
     step = clean(re.sub(r"[`*_]", "", found[-1]), 70)
     span = CMD_SPAN.search(found[-1]) if re.match(r"(you|owner)\b", step, re.I) else None
     cmd = span.group(1) if span else ""
-    if len(cmd) > 300 or clean(cmd, 300) != cmd or SECRET_LIKE.search(cmd):
+    if len(cmd) > 300 or clean(cmd, 300) != cmd or SECRET_LIKE.search(cmd) or SECRET_RUN.search(cmd):
         cmd = ""
     return step, cmd
 
