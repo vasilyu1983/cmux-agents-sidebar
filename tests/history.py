@@ -709,7 +709,7 @@ finally:
 # One whole pass (main) with a made-up cmux and ps: two Claude Code sessions in the two clones and a Codex tab in the
 # worktree. The overlap fields reach the description part of each, the Codex tab too.
 e2e_home = tempfile.mkdtemp()
-saved = (os.environ["HOME"], watcher.TABS_FILE, watcher.STARTS_FILE, watcher.CACHE, watcher.run)
+saved = (os.environ["HOME"], watcher.TABS_FILE, watcher.STARTS_FILE, watcher.CACHE, watcher.run, watcher.write_hive, watcher.write_history)
 os.environ["HOME"] = e2e_home
 watcher.TABS_FILE, watcher.STARTS_FILE, watcher.CACHE = os.path.join(e2e_home, "tabs.json"), os.path.join(e2e_home, "starts.json"), None
 write(ov("ov-a", "app.py"), "x\n")
@@ -740,6 +740,8 @@ def fake_run(args):
         described.append(args[-1])
     return Ran("{}")
 watcher.run = fake_run
+# The page files sit beside label-tabs.py: a test pass must not write its made-up sessions there.
+watcher.write_hive = watcher.write_history = lambda *args: None
 watcher.DIRTY.clear()
 try:
     with contextlib.redirect_stderr(errors), contextlib.redirect_stdout(io.StringIO()):
@@ -747,7 +749,7 @@ try:
 finally:
     codex.kill()
     codex.wait()
-    os.environ["HOME"], watcher.TABS_FILE, watcher.STARTS_FILE, watcher.CACHE, watcher.run = saved
+    os.environ["HOME"], watcher.TABS_FILE, watcher.STARTS_FILE, watcher.CACHE, watcher.run, watcher.write_hive, watcher.write_history = saved
 parts = {part.split(": ", 1)[0]: part for part in (described[-1].split(" | ") if described else [])}
 check("a whole pass puts the git overlap on both sessions and on the Codex tab",
       "overlap 1 · with app.py ↔ main-b2" in parts.get("main-a1", "")
