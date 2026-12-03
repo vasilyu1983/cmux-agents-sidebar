@@ -1751,9 +1751,10 @@ def report_text(worker_sid, lead_sid):
     who = re.sub(r"[^A-Za-z0-9._-]", "", name)[:24] or "worker"
     # Never pasted: a closing tag in any spelling that could end the wrapper early, a control character other than
     # tab and line end (Esc could end a bracketed paste, a carriage return could submit), or a very long reply. The
-    # tag check folds case and width forms, then keeps only a-z, "_", "<" and "/", so no space, invisible or format
-    # character can hide the tag; a false match only copies the report instead of pasting it.
-    squeezed = re.sub(r"[^a-z_</]", "", unicodedata.normalize("NFKC", text).casefold())
+    # tag check folds case and width forms, splits accented letters and drops their marks, then keeps only a-z, "_",
+    # "<" and "/", so no space, mark, invisible or format character can hide the tag; a false match only copies.
+    split = unicodedata.normalize("NFKD", text.casefold())
+    squeezed = re.sub(r"[^a-z_</]", "", "".join(c for c in split if not unicodedata.category(c).startswith("M")))
     unsafe = ("</worker_report" in squeezed or re.search(r"[\x00-\x08\x0b-\x1f\x7f-\x9f]", text)
               or len(text.encode()) > 200_000)
     mode = "unsafe" if unsafe else "paste" if lead_status == "idle" else "busy"
