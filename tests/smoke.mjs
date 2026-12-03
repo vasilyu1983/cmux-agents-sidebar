@@ -1490,5 +1490,53 @@ check("Antigravity watcher state overrides stale cmux working status, shows titl
   ctx.__setData("workspaces", JSON.stringify(workspaces));
 });
 
+// READY TO LAUNCH: the cards of a lead's packet. Launch runs only agent-run.sh with the packet path and the block
+// number; an item with a bad path, number or title makes no card; a launched card says so and opens its tab.
+check("a packet gives READY TO LAUNCH cards whose Launch runs only agent-run.sh --packet with the path and number", () => {
+  const P = "/private/tmp/claude/session-prompts-demo.md";
+  const Q = (n) => "FFFFFFFF-0000-0000-0000-00000000000" + n;
+  const cmd = (run) => "\"$SHELL\" -lic '" + run + "; exec env ${ZDOTDIR:+\"CMUX_ZSH_ZDOTDIR=$ZDOTDIR\"} ${CMUX_SHELL_INTEGRATION_DIR:+\"ZDOTDIR=$CMUX_SHELL_INTEGRATION_DIR\"} \"$SHELL\" -l'";
+  const bad = ["/tmp/session-prompts-demo.md=1===Bad path", "/private/tmp/claude/session-prompts-a b.md=1===Bad space",
+    "/private/tmp/claude/session-prompts-'q.md=1===Bad quote", P + "=x===Bad number", P + "=1===Bad $(id)", P + "=1=a b==Bad lead"];
+  ctx.__setData("workspaces", JSON.stringify([{
+    id: "ws-pk", title: "pk", directory: "/work/pk", color: "#336699", selected: false, unread: 0,
+    description: ["/work/pk", "@home: " + HOME, "@primary: main", "@limits: claude,,,,0;claude,,,,0,work;codex,,,,0;grok,,,,0;agy,,,,0",
+      "@packets: " + [P + "=3=lead-1==Launch workers", P + "=4===Report back", P + "=5==" + Q(8) + "=Done one", ...bad].join(";"), "lead-1: sonnet"].join(" | "),
+    tabs: [tab(1, "[lead-1] t", { id: Q(7) }), tab(2, "worker", { id: Q(8) })], agents: [agent("lead-1", Q(7), "idle", "claude")], prs: [],
+  }, {
+    id: "ws-sel", title: "sel", directory: "/work/sel", description: "/work/sel", color: "#34C759", selected: true, unread: 0, tabs: [], agents: [], prs: [],
+  }]));
+  ctx.__setData("selectedId", JSON.stringify("ws-sel"));
+  const texts = withText(() => true).map((n) => n.props.text);
+  must(texts.includes("READY TO LAUNCH"), "no READY TO LAUNCH block: " + texts.join(" | "));
+  for (const t of ["Session 3 · Launch workers", "from lead-1 · demo", "Session 4 · Report back", "from unknown · demo", "from unknown · demo · launched"]) mustContain(texts.join("\n"), t);
+  must(!texts.some((t) => /Bad /.test(t)), "an item that fails a check made a card: " + texts.filter((t) => /Bad /.test(t)).join(" | "));
+  // The Launch menu offers the start menu's accounts, for Claude, Codex and Antigravity only. The launched card has none.
+  must(withText((t) => t === "Launch").length === 2, "Launch menus: " + withText((t) => t === "Launch").length);
+  must(withText((t) => t === "Grok").length === 0 && withText((t) => t === "work").length >= 2 && withText((t) => t === "Antigravity").length >= 2, "menu items: " + texts.join(" | "));
+  let before = cmuxCalls().length;
+  tap(withText((t) => t === "Codex")[0]);
+  let calls = cmuxCalls().slice(before);
+  must(calls.length === 1 && calls[0].method === "surface.create" && calls[0].params.workspace_id === "ws-pk"
+    && calls[0].params.initial_command === cmd('AGENT_ACCOUNT=main "$HOME/.config/cmux/scripts/agent-run.sh" codex --packet ' + P + " 3"),
+    "Codex launch (in the lead's workspace): " + JSON.stringify(calls));
+  must(withText((t) => t === "from lead-1 · demo · launched").length === 1 && withText((t) => t === "Launch").length === 1,
+    "the card is not marked launched at once: " + withText(() => true).map((n) => n.props.text).join(" | "));
+  before = cmuxCalls().length;
+  // The launched card keeps its menu under "Launch Again", so the item is taken from the card of Session 4.
+  tap(subtree(tapTarget(withText((t) => t === "Session 4 · Report back")[0])).find((n) => n.props.text === "Antigravity"));
+  calls = cmuxCalls().slice(before);
+  must(calls.length === 1 && calls[0].params.workspace_id === "ws-sel"
+    && calls[0].params.initial_command === cmd('"$HOME/.config/cmux/scripts/agent-run.sh" agy --packet ' + P + " 4"),
+    "Antigravity launch (no account, selected workspace for an unknown lead): " + JSON.stringify(calls));
+  before = cmuxCalls().length;
+  tap(tapTarget(withText((t) => t === "Session 5 · Done one")[0]));
+  calls = cmuxCalls().slice(before);
+  must(calls.length === 1 && calls[0].method === "surface.focus" && calls[0].params.surface_id === Q(8) && calls[0].params.workspace_id === "ws-pk",
+    "a launched card does not open its tab: " + JSON.stringify(calls));
+  ctx.__setData("selectedId", JSON.stringify("ws-api"));
+  ctx.__setData("workspaces", JSON.stringify(workspaces));
+});
+
 console.log(failed === 0 ? "\nOK: all checks passed (runtime: " + path.basename(path.dirname(runtimePath)) + ")" : "\nFAILED: " + failed + " check(s)");
 process.exit(failed === 0 ? 0 : 1);

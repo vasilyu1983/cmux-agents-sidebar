@@ -3,6 +3,7 @@
 # Starts a coding-agent tool with the account that belongs to the current folder.
 #   agent-run.sh <tool> [arguments for the tool...]
 #   agent-run.sh --which <tool>    prints the account name, or "default" for the tool's normal folder
+#   agent-run.sh <claude|codex|agy> --packet <file> <n>    starts a worker from block <n> of a lead's packet file
 # Accounts and rules come from ~/.config/cmux/agents-accounts (see examples/agents-accounts.example).
 # Without that file the tool starts exactly as before. AGENT_ACCOUNT=<name> overrides the rules for one start.
 # AGENT_PROFILE=<name> adds the arguments of that profile line of ~/.config/cmux/agents-profiles (see
@@ -22,8 +23,42 @@ case "$tool" in
   codex) var=CODEX_HOME ;;
   opencode) var=XDG_DATA_HOME ;;
   grok) var=GROK_HOME ;;
+  # Antigravity has one account, so it starts here only from a packet, by its fixed word, with no folder variable.
+  agy) [ "${1:-}" = "--packet" ] && [ "$which_only" = 0 ] || die "agy starts here only with --packet" ;;
   *) die "no account support for this tool (supported: claude, codex, opencode, grok)" ;;
 esac
+
+# A packet start: the panel's Launch button runs "agent-run.sh <tool> --packet <file> <n>". The prompt is the
+# COMMON block and block <n> of the lead's packet, built here as lane-start.sh builds it, and it reaches the tool as
+# one argument: no shell reads its text. Any doubt about the file or the number refuses the start.
+packet=""
+if [ "${1:-}" = "--packet" ]; then
+  [ "$which_only" = 0 ] && [ $# -eq 3 ] || die "usage: agent-run.sh <claude|codex|agy> --packet <file> <n>"
+  case "$tool" in claude | codex | agy) ;; *) die "--packet starts claude, codex or agy only" ;; esac
+  packet="$2"; block_n="$3"
+  [[ "$packet" =~ ^/private/tmp/claude/session-prompts-[A-Za-z0-9._-]+\.md$ ]] || die "the packet must be /private/tmp/claude/session-prompts-<name>.md"
+  # -f follows a link, so the link test comes first.
+  ! [ -L "$packet" ] && [ -f "$packet" ] || die "the packet is not a regular file"
+  [ -O "$packet" ] || die "the packet is not yours"
+  [[ "$block_n" =~ ^[0-9]{1,3}$ ]] || die "the block number must be digits"
+  # block <heading pattern>: the text under that "## " heading, up to the next "## " heading (as in lane-start.sh).
+  block() { awk -v p="$1" '/^## / { on = ($0 ~ p) ; next } on' "$packet"; }
+  session="$(block "^## Session $block_n:")"
+  [ -n "$session" ] || die "no block '## Session $block_n:' in the packet"
+  prompt="$(block '^## COMMON')
+
+$session"
+  if [ "$tool" = agy ]; then set -- -i "$prompt"; else set -- "$prompt"; fi
+fi
+
+# The launch record: the panel marks the packet card "launched" and links it to this tab. It holds the tab id, the
+# packet path, the block number and the time; no prompt text. Outside a cmux tab there is no tab to link.
+note_launch() {
+  [ -n "$packet" ] && [[ "${CMUX_SURFACE_ID:-}" =~ ^[0-9A-Fa-f-]{36}$ ]] || return 0
+  mkdir -p "$HOME/.cache/cmux-agents" &&
+    (umask 077 && printf '%s\t%s\t%s\t%s\n' "$CMUX_SURFACE_ID" "$packet" "$block_n" "$(date +%s)" >>"$HOME/.cache/cmux-agents/launches") ||
+    echo "agent-run: the launch is not recorded; the panel will not mark it" >&2
+}
 
 # The profile: "profile <tool> <name> <arguments...>". A word that starts with "~/" means your home folder.
 extra=()
@@ -54,6 +89,7 @@ start() {
   real="$(command -v "$tool")" || die "$tool is not on PATH"
   # A copy or link of this script named like the tool would call itself without end.
   [ "$real" -ef "$0" ] && die "$tool on PATH is this script; call the real tool from a shell function"
+  note_launch
   # In a cmux tab the tool's name is a shell function that runs cmux's own wrapper, and the wrapper adds
   # the hooks that report the session to cmux. A script does not see that function, so it calls the wrapper.
   local wrap=""
@@ -68,6 +104,7 @@ start() {
   exec "$tool" ${extra[@]+"${extra[@]}"} "$@"
 }
 
+[ "$tool" = agy ] && start "$@"
 [ -f "$conf" ] || start "$@"
 
 known=" default "; best=""; best_len=-1; fallback=""; count=0; n=0

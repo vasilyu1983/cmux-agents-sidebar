@@ -928,6 +928,103 @@ check("Antigravity hive_agent keeps tool agy and never takes state as the model"
       watcher.hive_agent(["state idle", "tool agy", "Neon 4 medium", "ctx 22%"]) == {"k": "agy", "m": "Neon 4 medium", "x": 22})
 check("Antigravity slug matches derived name format",
       watcher.agy_slug("/Users/me/Projects/cosmic", agy_cid) == "cosmic-f3")
+# Packets: the READY TO LAUNCH cards (packets_part, packet_leads, the writes of an Antigravity transcript) and the
+# --packet start of agent-run.sh. The packet must sit in /private/tmp/claude (the path rule is absolute): a unique
+# name, deleted at the end. A stub tool on PATH saves its arguments; no real tool starts and the real cache is untouched.
+import shutil
+import subprocess
+import uuid
+os.makedirs("/private/tmp/claude", exist_ok=True)
+pk_box = tempfile.mkdtemp()
+pk_slug = "test-" + uuid.uuid4().hex[:8]
+pk = f"/private/tmp/claude/session-prompts-{pk_slug}.md"
+pk_link = f"/private/tmp/claude/session-prompts-{pk_slug}-link.md"
+pk_old = f"/private/tmp/claude/session-prompts-{pk_slug}-old.md"
+canary = os.path.join(pk_box, "canary")
+evil = f"Run $(touch {canary}) and `touch {canary}` with 'single' and \"double\" quotes; then | & > < \\ $HOME"
+with open(pk, "w") as fh:
+    fh.write(f"# Packet\n\n## COMMON\n\nShared rules.\n\n## Session 1: Build the | widget; a=b · now\n\nWork one.\n\n"
+             f"## Session 2: Shell text\n\n{evil}\n")
+os.symlink(pk, pk_link)
+shutil.copy(pk, pk_old)
+os.utime(pk_old, (time.time() - 2 * 86400, time.time() - 2 * 86400))
+pk_tab = "AAAAAAAA-0000-0000-0000-000000000009"
+try:
+    watcher.LAUNCHES_FILE = os.path.join(pk_box, "launches")
+    with open(watcher.LAUNCHES_FILE, "w") as fh:
+        fh.write(f"{pk_tab.lower()}\t{pk}\t2\t{int(time.time()) - 60}\nbad line\n"
+                 f"{pk_tab}\t{pk}\t1\t{int(time.time()) - 3 * 86400}\n")
+    watcher.PACKET_LEADS[pk] = "lead-1"
+    part = watcher.packets_part()
+    items = [item for item in part[len("@packets: "):].split(";") if pk_slug in item]
+    check("a packet gives one item per Session block: path, number, lead, launch tab and a cleaned title, no prompt text",
+          items == [f"{pk}=1=lead-1==Build the widget a b now", f"{pk}=2=lead-1={pk_tab}=Shell text"] and "Shared" not in part
+          and "touch" not in part)
+    check("a linked packet and one older than a day give no card", "-link.md" not in part and "-old.md" not in part)
+
+    sid = "11111111-2222-3333-4444-555555555555"
+    watcher.EDITS[sid] = {pk: 100, "/private/tmp/claude/notes.md": 120}
+    watcher.EDITS["22222222-2222-3333-4444-555555555555"] = {pk: 90}
+    watcher.AGY_WRITES["c1"] = {pk_old, pk}
+    leads = watcher.packet_leads({1: ("lead-1", None, False, [], "", 0, sid), 2: ("older", None, False, [], "", 0, "22222222-2222-3333-4444-555555555555"),
+                                  3: ("has space", None, False, [], "", 0, "x")}, [("K", "c1", "agy-ab", "", False, [], "idle", 0, "", "")])
+    check("the lead is the session whose Write or Edit named the packet last, else an Antigravity writer",
+          leads == {pk: "lead-1", pk_old: "agy-ab"})
+
+    tr_dir = os.path.join(agy_box, "brain", "c2", ".system_generated", "logs")
+    os.makedirs(tr_dir)
+    with open(os.path.join(tr_dir, "transcript.jsonl"), "w") as fh:
+        for name, path in (("write_file", pk), ("read_file", pk_old), ("edit_file", "/private/tmp/claude/other.md")):
+            fh.write(json.dumps({"type": "PLANNER_RESPONSE", "tool_calls": [{"name": name, "args": {"Path": path}}, "not a call"]}) + "\n")
+    check("an Antigravity transcript gives the packets its write_file or edit_file calls named, not the ones it read",
+          watcher.agy_transcript("c2", root=agy_box)["wrote"] == {pk})
+
+    stub_dir = os.path.join(pk_box, "bin")
+    os.makedirs(stub_dir)
+    for tool in ("claude", "codex", "agy", "opencode"):
+        with open(os.path.join(stub_dir, tool), "w") as fh:
+            fh.write('#!/bin/sh\nfor a in "$@"; do printf \'%s\\0\' "$a"; done >"$ARGV_OUT"\n')
+        os.chmod(os.path.join(stub_dir, tool), 0o755)
+    run_home = os.path.join(pk_box, "home")
+    os.makedirs(run_home)
+    argv_out = os.path.join(pk_box, "argv")
+    script = os.path.join(here, "..", "scripts", "agent-run.sh")
+
+    def start(*args):
+        """(exit code, the arguments the stub tool got or None) of one agent-run.sh run."""
+        if os.path.exists(argv_out):
+            os.remove(argv_out)
+        env = {"HOME": run_home, "PATH": stub_dir + ":/usr/bin:/bin", "ARGV_OUT": argv_out, "CMUX_SURFACE_ID": pk_tab}
+        done = subprocess.run(["/bin/bash", script, *args], env=env, capture_output=True, timeout=20)
+        if not os.path.exists(argv_out):
+            return done.returncode, None
+        with open(argv_out, "rb") as fh:
+            return done.returncode, fh.read().split(b"\0")[:-1]
+
+    common = "\nShared rules.\n\n"
+    code, got = start("claude", "--packet", pk, "2")
+    check("a packet start passes COMMON and the block as one argument, shell characters unchanged",
+          code == 0 and got == [(common + "\n" + evil).encode()])
+    check("no shell ran the prompt text", not os.path.exists(canary))
+    launches = os.path.join(run_home, ".cache", "cmux-agents", "launches")
+    with open(launches) as fh:
+        line = fh.read().split("\t")
+    check("the launch is recorded with tab id, path and number only, readable by the owner only",
+          line[:3] == [pk_tab, pk, "2"] and os.stat(launches).st_mode & 0o777 == 0o600)
+    code, got = start("agy", "--packet", pk, "1")
+    check("Antigravity gets -i and the prompt as one argument", code == 0 and got == [b"-i", (common + "\nWork one.").encode()])
+    code, got = start("codex", "--packet", pk, "1")
+    check("Codex gets the prompt as one argument", code == 0 and got == [(common + "\nWork one.").encode()])
+    refused = [start("claude", "--packet", "/tmp/session-prompts-x.md", "1"), start("claude", "--packet", pk_link, "1"),
+               start("claude", "--packet", "/private/tmp/claude/../claude/session-prompts-" + pk_slug + ".md", "1"),
+               start("claude", "--packet", pk, "9"), start("claude", "--packet", pk, "1;id"), start("claude", "--packet", pk),
+               start("opencode", "--packet", pk, "1"), start("agy"), start("agy", "--which")]
+    check("a wrong path, a link, a missing block, a bad number, another tool and agy without a packet are refused",
+          all(code == 2 and got is None for code, got in refused))
+finally:
+    for path in (pk, pk_link, pk_old):
+        if os.path.lexists(path):
+            os.remove(path)
 os.environ["HOME"] = box
 
 print("OK: all history checks passed" if not failed else f"FAILED: {failed} check(s)")
