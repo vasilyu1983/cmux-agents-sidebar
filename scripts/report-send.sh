@@ -6,8 +6,9 @@
 # Only ids reach this script, and each is checked again here. label-tabs.py --report reads the report from the
 # worker's transcript now; the text stays in this script's memory and reaches cmux or pbcopy as one argument or on
 # stdin, never inside a shell string. The record in ~/.cache/cmux-agents/reports holds the worker's tab id, one
-# word and the reply's id: "pasted", "copied" (the lead was busy) or "unconfirmed" (the paste failed, or the
-# report could not be pasted safely; it was copied when it could be). The tab closes itself at the end.
+# word and the reply's id: "pasted"; "copied" (the lead was busy), "unsafe-hidden|tag|long" (never pasted) or
+# "nolead" (no Claude Code record of the lead), each copied instead; or "unconfirmed" (the paste or the copy
+# failed, or the last reply is no report). The tab closes itself at the end.
 set -u
 here="$(cd "$(dirname "$0")" && pwd)"
 uuid='^[0-9A-Fa-f-]{36}$'
@@ -35,7 +36,7 @@ if out="$(python3 "$here/label-tabs.py" --report "$worker_sid" "$lead_sid")"; th
   if [ "$mode" = paste ] && cmux send --paste --workspace "$lead_ws" --surface "$lead_tab" -- "$text" >/dev/null 2>&1; then
     status=pasted
   elif printf '%s' "$text" | pbcopy; then
-    [ "$mode" = busy ] && status=copied
+    case "$mode" in busy) status=copied ;; unsafe-hidden | unsafe-tag | unsafe-long | nolead) status="$mode" ;; esac
   fi
 fi
 

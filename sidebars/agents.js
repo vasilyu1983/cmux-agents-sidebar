@@ -243,7 +243,7 @@ function sessionsOf(w) {
       else if (f === "ended" || f === "gone" || f === "safe") s[f] = true;
       // "report ready": the last reply is a worker's report; "report pasted" (copied, unconfirmed): what
       // report-send.sh did with it. A word only; the report text never reaches the description.
-      else if (f.startsWith("report ")) { const m = /^report (ready|pasted|copied|unconfirmed)$/.exec(f); if (m) s.report = m[1]; }
+      else if (f.startsWith("report ")) { const m = /^report (ready|pasted|copied|unsafe-hidden|unsafe-tag|unsafe-long|nolead|unconfirmed)$/.exec(f); if (m) s.report = m[1]; }
       else if (f.startsWith("sess ")) { if (/^sess [0-9a-f-]{36}$/.test(f)) s.sid = f.slice(5); }
       else if (/^(dir|home|last|brief) /.test(f)) { const m = /^(dir|home|last|brief) ([~/][^\t]{0,199})$/.exec(f); if (m) s[m[1]] = m[2]; }
       else if (f.startsWith("screen ")) {
@@ -446,7 +446,7 @@ function pillsOf(a, sess, w) {
   if (sess.look !== "working" && yours(sess.next)) add("you", "→ you", ORANGE);
   // A lead with reports of its workers that are not pasted yet; a worker's report that was pasted, copied or not.
   add("reports", sess.reports ? sess.reports + (sess.reports > 1 ? " reports" : " report") : "", ORANGE);
-  plain("report", sess.lead && sess.report !== "ready" ? sess.report ?? "" : "");
+  plain("report", sess.lead && sess.report !== "ready" ? (sess.report === "nolead" ? "no lead" : String(sess.report ?? "").startsWith("unsafe") ? "unsafe" : sess.report ?? "") : "");
   plain("ahead", sess.ahead > 0 ? "↑" + sess.ahead : "");
   plain("dup", sess.dup ? "dup" : "");
   // 10 compactions or more: yellow, a fresh session with a hand-over costs less.
@@ -572,14 +572,19 @@ const REPORT_LINE = {
   ready: (lead) => "ready: Paste report into " + lead + " (row menu)",
   pasted: (lead) => "pasted into " + lead + ": press Enter there to send it",
   copied: () => "copied: lead busy; paste it when the lead is idle",
-  unconfirmed: () => "unconfirmed: the paste failed or was not safe; the report was copied when it could be",
+  "unsafe-hidden": () => "copied: unsafe text (hidden characters); read it before you paste it",
+  "unsafe-tag": () => "copied: unsafe text (closing tag); read it before you paste it",
+  "unsafe-long": () => "copied: unsafe text (over 200 KB); read it before you paste it",
+  nolead: (lead) => "copied: no Claude Code record of " + lead + "; paste it by hand",
+  unconfirmed: () => "unconfirmed: the paste failed; the report was copied when it could be",
 };
 // The ids that report-send.sh gets for a worker's report, or null: the worker's tab and session, the lead's tab,
 // workspace and session. Only ids of these forms reach the shell.
 const ID = /^[0-9A-Fa-f-]{36}$/, SID = /^[0-9a-f-]{36}$/;
 function reportTarget(sess, tab) {
   const lead = crew().leads[sess.lead];
-  if (!sess.report || !lead) return null;
+  // After "pasted" the report is in the lead's prompt: a second paste would be refused and read as a failure.
+  if (!sess.report || sess.report === "pasted" || !lead) return null;
   const t = { lead: sess.lead, workerTab: String(tab?.id ?? ""), workerSid: sess.sid ?? "", leadTab: lead.tabId, leadWs: lead.wsId, leadSid: lead.sid };
   return ID.test(t.workerTab) && SID.test(t.workerSid) && ID.test(t.leadTab) && ID.test(t.leadWs) && SID.test(t.leadSid) ? t : null;
 }

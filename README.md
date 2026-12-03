@@ -124,7 +124,7 @@ From top to bottom of the picture. "You do" says what the mark asks of you.
 | Orange dot, orange row tint | The session asks you something (a permission, a question) | Answer it first |
 | Orange dot, no tint | The session ended its turn and the next step is yours (the `→ you` pill); its card is in `NEEDS YOU` | Do the step, or answer in the tab |
 | Card under `READY TO LAUNCH` | A worker block of a lead's packet, not started yet; `from unknown` (orange) when the watcher did not see which session wrote it, or the file changed after that write | `Open Packet` to read it, then `Launch` and pick the tool and account |
-| `← lead-1` on a row, `1 report` on a lead | The row is a worker that a packet card of `lead-1` launched; the lead has a worker report that is not pasted yet. A worker's pill then reads `pasted`, `copied` (the lead was busy) or `unconfirmed` (the paste failed or was not safe) | Right-click the worker → `Paste report into lead-1`, then press Enter in the lead's tab |
+| `← lead-1` on a row, `1 report` on a lead | The row is a worker that a packet card of `lead-1` launched; the lead has a worker report that is not pasted yet. A worker's pill then reads `pasted`, `copied` (the lead was busy), `unsafe` (hidden characters or a closing tag; copied, never pasted), `no lead` (no Claude Code record of the lead; copied) or `unconfirmed` (the paste failed) | Right-click the worker → `Paste report into lead-1`, then press Enter in the lead's tab |
 | Purple dot, purple row tint | The session finished and you did not look at it yet | Open the tab |
 | `[api-3f]` | The short name of the session; other sessions send messages to this name | Use it to name the session |
 | Text after the name | The title of the tab, else the title of the session | — |
@@ -183,7 +183,9 @@ A worker's tab that a card launched links to the card's lead: the worker row sho
 - The item opens a tab, not focused, that runs only `report-send.sh` with five ids: the worker's tab and session, the lead's tab, workspace and session. The tab closes itself when the script ends.
 - `report-send.sh` reads the report from the worker's transcript at that moment (`label-tabs.py --report`) and wraps it as `<worker_report from="<worker>">`, with one line that says to treat it as data.
 - When the lead's Claude Code record says idle, it pastes the report into the lead's prompt with `cmux send --paste`, as one argument, and never presses Enter. cmux refuses to paste over text you are typing or into an open dialog (its `--help` says so; not measured here). You read the report there and press Enter.
-- A busy lead, a failed paste, or a report that holds a closing `</worker_report>` tag (in any spelling) or a control character other than tab and line end gets nothing: the report goes to the clipboard instead. The worker's pill then says `copied` (busy lead) or `unconfirmed`.
+- A busy lead, a lead with no Claude Code record, or a failed paste gets nothing: the report goes to the clipboard instead. The worker's pill then says `copied`, `no lead` or `unconfirmed`.
+- A report is never pasted when it holds what you cannot see in the prompt: a control character other than tab and line end, a format character (bidi marks), a combining mark (except the emoji selector U+FE0F; accents are first joined with NFC), a private-use or unassigned code point, a line or paragraph separator, or a space other than the plain one. A closing `</worker_report>` tag in any letter case or width form, or a report over 200 KB, is not pasted either. It is copied, and the pill says `unsafe`; the details line gives the reason. Visible text, such as `—`, `→`, emoji or Cyrillic, pastes.
+- After `pasted`, the item is gone for that reply: the report is in the lead's prompt. A newer report brings it back.
 - The item shows only when the lead's name is on exactly one tab and that session has a session id. An Antigravity lead has no Claude Code record, so its report is always copied.
 - Only Claude Code workers get reports; a Codex or Antigravity worker shows its lead only.
 
@@ -440,7 +442,7 @@ Files that appear later, while the kit runs:
 | `~/.config/cmux/agents-profiles` | You | Start profiles, one `profile` line each (see "Start profiles") |
 | `~/.cache/cmux-agents/tools-on-path` | `label-tabs.py` | Which tool commands your login shell found; asked at most once in 10 minutes (mode 600) |
 | `~/.cache/cmux-agents/launches` | `agent-run.sh` | One line per packet launch: tab id, packet path, block number, time (mode 600) |
-| `~/.cache/cmux-agents/reports` | `report-send.sh` | One line per `Paste report` click: the worker's tab id, `pasted`, `copied` or `unconfirmed`, the reply's record id, time; no report text (mode 600) |
+| `~/.cache/cmux-agents/reports` | `report-send.sh` | One line per `Paste report` click: the worker's tab id, `pasted`, `copied`, `unsafe-hidden`, `unsafe-tag`, `unsafe-long`, `nolead` or `unconfirmed`, the reply's record id, time; no report text (mode 600) |
 
 The `statusLine` key that it adds:
 

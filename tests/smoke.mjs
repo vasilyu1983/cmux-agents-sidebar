@@ -1602,6 +1602,13 @@ check("a launched worker shows its lead, and Paste report runs only report-send.
   mustContain(textOf(), "ready: Paste report into lead-1 (row menu)");
   crewData("report pasted");
   must(texts().includes("pasted") && !texts().includes("1 report"), "a pasted report still counts: " + texts().join(" | "));
+  must(paste().length === 0, "a pasted report still offers Paste: " + paste().length);
+  crewData("report unsafe-hidden");
+  must(texts().includes("unsafe") && paste().length === 1, "an unsafe report: " + texts().join(" | "));
+  mustContain(textOf(), "copied: unsafe text (hidden characters)");
+  crewData("report nolead");
+  must(texts().includes("no lead"), "a report with no lead record: " + texts().join(" | "));
+  mustContain(textOf(), "copied: no Claude Code record of lead-1");
   crewData("report ready", "lead-1: sonnet");
   must(texts().includes("← lead-1") && paste().length === 0, "a lead with no session id got a Paste item");
   crewData("report ready", undefined, [tab(3, "[lead-1] other", { id: W(3) })]);
