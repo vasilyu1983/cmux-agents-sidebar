@@ -1014,6 +1014,71 @@ check("when the plain reason arrives, the ask becomes a wait on its agents and i
   must(withText((t) => t === "[k-nowait]").length === 1 && withText((t) => t === "1 need you").length === 1, "k-nowait still shows in NEEDS YOU");
   must(rowText("k-nowait").includes("finished · not seen · agents running"), "k-nowait is not an unseen wait on its agents: " + rowText("k-nowait").join(" | "));
 });
+// A fourth data set: a dialog wait and steps for the owner ("Next: you ...") share the NEEDS YOU block. The tab order
+// is the reverse of the wait order, so the sort check can fail. e-cut has a cut step and no exact command.
+const E = (n) => "EEEEEEEE-0000-0000-0000-00000000000" + n;
+const OWNER = { "e-decide": "next you approve, then run the deploy", "e-ask": "waits permission prompt",
+  "e-cut": "next you paste the deploy line", "e-run": "next you run the merge command · cmd gh pr merge 7",
+  "e-kids": "next you review the diff · sub 1/2: Lint", "e-lead": "next the lead merges" };
+const ownerData = (over = {}) => {
+  const fields = { ...OWNER, ...over };
+  const names = Object.keys(OWNER);
+  const since = { "e-decide": 60, "e-ask": 300, "e-cut": 900, "e-run": 1200, "e-kids": 1500, "e-lead": 1800 };
+  return [{
+    id: "ws-owner", title: "ignored", directory: "/work/owner", color: "#336699", selected: true, unread: 0,
+    description: ["owner", ...names.map((n) => n + ": sonnet · " + fields[n]), "@home: " + HOME].join(" | "),
+    tabs: names.map((n, i) => tab(i + 1, "[" + n + "] t" + i, { id: E(i + 1), focused: n === "e-lead" })),
+    agents: names.map((n, i) => agent(n, E(i + 1), n === "e-ask" ? "needs_input" : "idle", "claude",
+      n === "e-ask" ? { sinceEpoch: EPOCH - 300 } : { lastActivityAt: EPOCH - since[n] })),
+    prs: [],
+  }];
+};
+check("NEEDS YOU holds a dialog wait and a \"Next: you ...\" wait, longest wait first, each with one tag", () => {
+  ctx.__setData("workspaces", JSON.stringify(ownerData()));
+  for (const n of ["e-ask", "e-run", "e-cut", "e-decide"]) must(withText((t) => t === "[" + n + "]").length === 2, n + " is not in NEEDS YOU and in its group");
+  // Subagents still run: it waits on them first. A step for the lead is not the owner's.
+  for (const n of ["e-kids", "e-lead"]) must(withText((t) => t === "[" + n + "]").length === 1, n + " shows in NEEDS YOU");
+  const first = (n) => reachable().map((x) => x.props.text).indexOf("[" + n + "]");
+  must(first("e-run") < first("e-cut") && first("e-cut") < first("e-ask") && first("e-ask") < first("e-decide"),
+    "NEEDS YOU is not sorted by wait: " + ["e-run", "e-cut", "e-ask", "e-decide"].map(first).join(" "));
+  const tagOf = (n) => subtree(cardOf(n)).filter((x) => x.props.weight === "semibold" && x.props.color === ORANGE).map((x) => x.props.text);
+  // "you run the merge command" names a merge, but the run verb at the start wins; "you approve, then run" is decide.
+  for (const [n, t] of [["e-ask", "asked"], ["e-run", "run"], ["e-cut", "run"], ["e-decide", "decide"]]) {
+    must(tagOf(n).includes(t), n + " has no tag " + t + ": " + tagOf(n).join(" | "));
+  }
+  must(rowText("e-run").includes("waiting 20m"), "the step card does not say how long it waited: " + rowText("e-run").join(" | "));
+});
+check("a run card copies its exact command and runs nothing; a cut step without one has no Copy", () => {
+  const copy = (n) => subtree(cardOf(n)).filter((x) => x.props.text === "Copy");
+  must(copy("e-run").length === 1, "the run card with a cmd field has no Copy button");
+  must(copy("e-cut").length === 0 && copy("e-decide").length === 0 && copy("e-ask").length === 0, "a card without an exact command has a Copy button");
+  const before = cmuxCalls().length;
+  tap(copy("e-run")[0]);
+  must(clipboard[clipboard.length - 1] === "gh pr merge 7", "Copy wrote " + JSON.stringify(clipboard[clipboard.length - 1]));
+  must(cmuxCalls().length === before, "Copy made a cmux call");
+});
+check("the head counts both kinds of wait; the you chip and the idle count stay as they were", () => {
+  must(withText((t) => t === "4 need you").length === 1, "no head count \"4 need you\"");
+  must(withText((t) => t === "5 idle").length === 1, "the idle count changed");
+  const you = withText((t) => t === "you").find((x) => parentOf(x.id)?.children.map(node).some((m) => m?.props.text === "4"));
+  must(you, "the you chip does not count the 4 sessions whose step is yours");
+  // The head count taps into the needs filter, which shows both kinds.
+  tap(withText((t) => t === "4 need you")[0]);
+  for (const n of ["e-ask", "e-run"]) must(withText((t) => t === "[" + n + "]").length >= 1, n + " is not under the needs filter");
+  must(withText((t) => t === "[e-lead]").length === 0, "e-lead shows under the needs filter");
+  tap(withText((t) => t === "4 need you")[0]);
+});
+check("the view by state shows a step for the owner in NEEDS YOU only; a card that turns into run gets Copy", () => {
+  tap(withText((t) => t === "By state")[0]);
+  must(withText((t) => t === "[e-run]").length === 1 && withText((t) => t === "[e-lead]").length === 1, "e-run is not in one section only");
+  tap(withText((t) => t === "Sessions")[0]);
+  ctx.__setData("workspaces", JSON.stringify(ownerData({ "e-decide": "next you run the release · cmd make release" })));
+  const copy = subtree(cardOf("e-decide")).filter((x) => x.props.text === "Copy");
+  must(copy.length === 1, "the card did not gain Copy when its step became run");
+  tap(copy[0]);
+  must(clipboard[clipboard.length - 1] === "make release", "Copy wrote " + JSON.stringify(clipboard[clipboard.length - 1]));
+  ctx.__setData("workspaces", JSON.stringify(workspaces));
+});
 // A workspace that began with no description: label-tabs.py left only its own parts there, so the text starts
 // with "| ". The group must take the folder name, not that label text.
 const B = (n) => "DDDDDDDD-0000-0000-0000-00000000000" + n;
