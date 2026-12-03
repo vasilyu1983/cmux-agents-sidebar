@@ -1368,6 +1368,7 @@ HISTORY_SAMPLE_SECONDS = 86400  # the views draw the samples of the last 12 hour
 HISTORY_GAP = 360  # a longer silence of the watcher (sleep, a stopped watcher) ends a block; it passes at least every 5 minutes
 HISTORY_BLOCKS = 20000
 HISTORY_STATES = ("working", "needs_input", "idle")
+HISTORY_PRS = 2000  # rows of PR outcomes kept: PR chips seen on sessions, and merged PRs
 
 
 def subagent_runs(sids):
@@ -1391,14 +1392,16 @@ def subagent_runs(sids):
     return runs
 
 
-def history_step(old, rows, readings, now, runs=()):
+def history_step(old, rows, readings, now, runs=(), links=None, merged=()):
     """The history for the views page after one pass of the watcher.
     old: the history before (any value; a broken one counts as empty).
     rows: (session id, name, workspace name, state, model, context %, cost, account[, compactions, cold cache])
     per live Claude Code session. readings: LIMIT_READINGS of this pass. runs: subagent_runs of this pass.
     Result: {"t": now, "s": {session id: {n, w, m, x, c, u, q, k}}, "b": [[session id, state, start, end], ...],
     "l": [[tool, window, account, used, reset, seen], ...], "p": [[session id, time, context % or None, cost], ...],
-    "e": [[session id, "compact" or "cold", time], ...], "g": [[session id, agent type, start, end], ...]}.
+    "e": [[session id, "compact" or "cold", time], ...], "g": [[session id, agent type, start, end], ...],
+    "r": [[PR number, session id, first seen, last seen, cost then], ...], "m": [[PR number, opened, merged], ...]}.
+    links: session id -> the PR number that its chip shows in this pass. merged: merged_prs() of this pass.
     A block grows while its session keeps its state and the watcher keeps running. p has one sample per session
     and minute at most, and only when a figure changed. e has a mark when the compaction count rose or the prompt
     cache went cold; the first pass that sees a session only notes its figures.
@@ -1416,6 +1419,7 @@ def history_step(old, rows, readings, now, runs=()):
                and p[1] >= now - HISTORY_SAMPLE_SECONDS]
     events = [e for e in old.get("e", []) if isinstance(e, list) and len(e) == 3 and isinstance(e[2], (int, float)) and e[2] >= keep]
     newest = {p[0]: p for p in samples}  # session id -> its newest sample
+    paid_now = {}  # session id -> its whole cost in this pass
     for sid, name, space, state, model, ctx, cost, account, *marks in rows:
         if state not in HISTORY_STATES or not re.fullmatch(SESSION_ID, str(sid)):
             continue
@@ -1431,6 +1435,8 @@ def history_step(old, rows, readings, now, runs=()):
             events.append([sid, "cold", now])
         paid = re.fullmatch(r"\$?(\d{1,6}(?:\.\d{1,2})?)", str(cost))
         share = ctx if isinstance(ctx, int) and not isinstance(ctx, bool) else None
+        if paid:
+            paid_now[sid] = float(paid.group(1))
         if paid or share is not None:
             sample, prior = [sid, now, share, float(paid.group(1)) if paid else None], newest.get(sid)
             if not prior or (prior[2:] != sample[2:] and now - prior[1] >= HISTORY_SAMPLE):
@@ -1462,11 +1468,27 @@ def history_step(old, rows, readings, now, runs=()):
             continue
         seen.add(key)
         limits.append(item)
+    # PR outcomes keep their own rows, apart from the session list, so a PR merged after its session left the history
+    # still has its cost. The cost is the session's whole cost at the last pass that showed the PR's chip on it: the
+    # chip shows once the PR is open, after most of the work. A session that carried two PRs counts for both.
+    whole = lambda v: isinstance(v, int) and not isinstance(v, bool)
+    figure = lambda v: isinstance(v, (int, float)) and not isinstance(v, bool)
+    carried = {(r[0], r[1]): r for r in old.get("r", []) if isinstance(r, list) and len(r) == 5 and whole(r[0])
+               and re.fullmatch(SESSION_ID, str(r[1])) and figure(r[2]) and figure(r[3]) and figure(r[4]) and r[3] >= keep}
+    for sid, number in (links or {}).items():
+        if sid in paid_now and whole(number) and 0 < number < 10**7:
+            row = carried.setdefault((number, sid), [number, sid, now, now, 0.0])
+            row[3], row[4] = now, paid_now[sid]
+    merges = {m[0]: m for m in old.get("m", []) if isinstance(m, list) and len(m) == 3 and all(whole(v) for v in m) and m[2] >= m[1]}
+    for number, opened, merged_at in merged or ():
+        merges[number] = [number, opened, merged_at]
     return {"t": int(now), "s": sessions, "b": blocks[-HISTORY_BLOCKS:], "l": limits[-5000:], "p": samples[-HISTORY_BLOCKS:],
-            "e": events[-2000:], "g": sorted(all_runs, key=lambda r: r[2])[-5000:]}
+            "e": events[-2000:], "g": sorted(all_runs, key=lambda r: r[2])[-5000:],
+            "r": sorted(carried.values(), key=lambda r: r[3])[-HISTORY_PRS:],
+            "m": sorted((m for m in merges.values() if m[2] >= keep), key=lambda m: m[2])[-HISTORY_PRS:]}
 
 
-def write_history(rows):
+def write_history(rows, links=None, merged=()):
     """Keeps history-data.js next to this script: the file that the Timeline, Limits and Rhythm views draw.
     Readable by the owner only. A failure here must never stop the tab labels."""
     folder = os.path.dirname(os.path.abspath(__file__))
@@ -1483,7 +1505,7 @@ def write_history(rows):
     except (OSError, ValueError) as err:
         print(f"label-tabs: history not read, a new one starts: {err}", file=sys.stderr)
     try:
-        data = history_step(old, rows, LIMIT_READINGS, int(time.time()), subagent_runs([row[0] for row in rows]))
+        data = history_step(old, rows, LIMIT_READINGS, int(time.time()), subagent_runs([row[0] for row in rows]), links, merged)
         handle, path = tempfile.mkstemp(dir=folder, prefix=".history-data.")  # mkstemp makes the file with mode 600
         with os.fdopen(handle, "w") as fh:
             fh.write(head + json.dumps(data, separators=(",", ":")).replace("<", "\\u003c") + tail)
@@ -1522,6 +1544,29 @@ def open_prs():
         if found:
             verdicts[int(found.group(1))] = clean(found.group(2), 24)
     return {branch: f"#{number} {verdicts.get(number, 'open')}".strip() for branch, number in heads.items()}
+
+
+def merged_prs():
+    """[(PR number, opened, merged)] from the owner board's merged.json, the answer of
+    `gh pr list --state merged --json number,createdAt,mergedAt`: at most 500 PRs. Only a whole PR number and two UTC
+    times of the exact form "2026-12-01T10:00:00Z" pass, nothing else is kept; a missing or broken file gives []."""
+    try:
+        items = json.loads(board_file("merged.json") or "[]")
+    except ValueError:
+        return []
+    found = []
+    for item in items[:500] if isinstance(items, list) else []:
+        if not isinstance(item, dict):
+            continue
+        number = item.get("number")
+        try:
+            opened, merged = (int(datetime.datetime.strptime(str(item.get(key)), "%Y-%m-%dT%H:%M:%SZ")
+                                  .replace(tzinfo=datetime.timezone.utc).timestamp()) for key in ("createdAt", "mergedAt"))
+        except ValueError:
+            continue
+        if isinstance(number, int) and not isinstance(number, bool) and 0 < number < 10**7 and opened <= merged:
+            found.append((number, opened, merged))
+    return found
 
 
 def subagents_of(sid, home):
@@ -2459,13 +2504,16 @@ def main():
     write_hive(tree, live, titles, {key: (states.get(key), fields) for key, fields in codex.items()},
                {key: (INSIDE.get(sid, {}), FOLDERS.get(sid, ""), SESSION_TITLES.get(sid, "")) for key, sid, *_rest in past})
     tabs, spaces = hive_places(tree, {key: FOLDERS.get(sid, "") for key, sid, *_rest in past})
-    rows = []
+    rows, links = [], {}
     for key, sid, name, status, model in past:
         agent = hive_agent(model)
         space = spaces.get(tabs[key][0], ("", False))[0] if key in tabs else ""
         rows.append((sid, name, space, status, agent.get("m", ""), agent.get("x"), agent.get("c", ""), agent.get("u", ""),
                      agent.get("q", 0), any(field.startswith("cold ") for field in model)))
-    write_history(rows)
+        pr = re.match(r"#(\d{1,7})\b", agent.get("p", ""))  # the PR chip: "#644 needs grant"
+        if pr:
+            links[sid] = int(pr.group(1))
+    write_history(rows, links, merged_prs())
     clean_cache({sid for *_rest, sid in names.values()})
 
 

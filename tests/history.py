@@ -60,8 +60,25 @@ h = step(h, [], [r, ["claude", "week", "", 41, T + 86400, T]], T + 15)
 check("one limit reading per figure, however often the watcher saw it", [x[3] for x in h["l"]] == [40, 41])
 
 check("a broken history file counts as empty", step("junk", [row("idle")], [], T)["b"] == [[SID, "idle", T, T]])
-check("no request or reply text has a place in the history", set(h) == {"t", "s", "b", "l", "p", "e", "g"}
+check("no request or reply text has a place in the history", set(h) == {"t", "s", "b", "l", "p", "e", "g", "r", "m"}
       and set(step({}, [row("idle")], [], T)["s"][SID]) == {"n", "w", "m", "x", "c", "u", "q", "k"})
+
+# PR outcomes: the PR chip of a session keeps the session's cost; the board's merged PRs give the open and merge times.
+h = step({}, [row("working", cost="$3.00")], [], T, (), {SID: 644})
+h = step(h, [row("idle", cost="$4.50")], [], T + 60, (), {SID: 644}, [(644, T - 3600, T + 30)])
+check("a PR chip keeps one row per PR and session: first and last sight, and the newest cost",
+      h["r"] == [[644, SID, T, T + 60, 4.5]] and h["m"] == [[644, T - 3600, T + 30]])
+check("PR rows hold numbers and a session id only", all(type(v) in (int, float) for r in h["r"] for v in r[:1] + r[2:])
+      and all(type(v) is int for m in h["m"] for v in m))
+h = step(step({}, [row("idle")], [], T, (), {SID: 7}), [], [], T + 86400, (), None, [(7, T - 60, T + 86400)])
+check("a PR merged after its session left keeps the session's cost", h["r"] == [[7, SID, T, T, 1.0]] and h["m"] == [[7, T - 60, T + 86400]])
+check("PR rows go 30 days after their last sight", step(h, [], [], T + 32 * 86400) == {**step(h, [], [], T + 32 * 86400), "r": [], "m": []})
+check("a session with no cost or a PR number that is not a whole number gives no PR row",
+      step({}, [row("idle", cost="")], [], T, (), {SID: 7})["r"] == [] and step({}, [row("idle")], [], T, (), {SID: "7"})["r"] == []
+      and step({}, [row("idle")], [], T, (), {SID: 0})["r"] == [])
+check("bad stored PR rows are dropped",
+      step({"r": [[1, "../x", T, T, 1.0], ["1", SID, T, T, 1.0], [1, SID, T, T]], "m": [[1, T, T - 1], [True, T, T], [2, T, T]]}, [], [], T)
+      == {**step({}, [], [], T), "m": [[2, T, T]]})
 
 # Samples of context and cost: the Context and Cost views draw them over time.
 h = step({}, [row("working", cost="$160.00")], [], T)
@@ -741,7 +758,19 @@ def fake_run(args):
     return Ran("{}")
 watcher.run = fake_run
 # The page files sit beside label-tabs.py: a test pass must not write its made-up sessions there.
-watcher.write_hive = watcher.write_history = lambda *args: None
+watcher.write_hive = lambda *args: None
+history_args = []
+watcher.write_history = lambda *args: history_args.append(args)
+# The owner board: main-a1's lane has the open PR #7 (its chip), and the merged list holds #7 and a broken row.
+e2e_tmp = tempfile.mkdtemp()
+write(os.path.join(e2e_tmp, "agents-board", "prs.json"), json.dumps([{"number": 7, "headRefName": "lane/a1"}]))
+write(os.path.join(e2e_tmp, "agents-board", "merged.json"), json.dumps([
+    {"number": 7, "createdAt": "2026-12-01T10:00:00Z", "mergedAt": "2026-12-02T12:30:00Z", "title": "not kept"},
+    {"number": "8", "createdAt": "2026-12-01T10:00:00Z", "mergedAt": "2026-12-02T12:30:00Z"},
+    {"number": 9, "createdAt": "2026-13-01T10:00:00Z", "mergedAt": "2026-12-02T12:30:00Z"},
+    {"number": 10, "createdAt": "2026-12-02T10:00:00Z", "mergedAt": "2026-12-01T10:00:00Z"}, {"number": True}, "junk"]))
+write(os.path.join(e2e_home, ".cache", "cmux-agents", "aaaaaaaa" + SID[8:]), "Opus 5\t42\t3.50\tlane/a1")
+saved_tmp, os.environ["TMPDIR"] = os.environ["TMPDIR"], e2e_tmp
 watcher.DIRTY.clear()
 try:
     with contextlib.redirect_stderr(errors), contextlib.redirect_stdout(io.StringIO()):
@@ -750,6 +779,7 @@ finally:
     codex.kill()
     codex.wait()
     os.environ["HOME"], watcher.TABS_FILE, watcher.STARTS_FILE, watcher.CACHE, watcher.run, watcher.write_hive, watcher.write_history = saved
+    os.environ["TMPDIR"] = saved_tmp
 parts = {part.split(": ", 1)[0]: part for part in (described[-1].split(" | ") if described else [])}
 check("a whole pass puts the git overlap on both sessions and on the Codex tab",
       "overlap 1 · with app.py ↔ main-b2" in parts.get("main-a1", "")
@@ -757,6 +787,17 @@ check("a whole pass puts the git overlap on both sessions and on the Codex tab",
       and "overlap 1 · with new.py ↔ main-b2" in parts.get(tab_id(3), ""))
 check("a whole pass reads the OpenCode tab by its own busy rules, and the Codex tab by the common ones",
       "screen working" in parts.get(tab_id(4), "") and "screen idle" in parts.get(tab_id(3), ""))
+pass_rows, pass_links, pass_merged = history_args[-1] if history_args else ([], {}, [])
+check("a whole pass hands the history the PR of each chip and the merged PRs that parse, with no title",
+      pass_links == {"aaaaaaaa" + SID[8:]: 7} and pass_merged == [(7, 1796119200, 1796214600)])
+check("its PR row carries the session's cost",
+      step({}, pass_rows, [], T, (), pass_links, pass_merged)["r"] == [[7, "aaaaaaaa" + SID[8:], T, T, 3.5]])
+os.environ["TMPDIR"], saved_tmp = e2e_tmp, os.environ["TMPDIR"]
+write(os.path.join(e2e_tmp, "agents-board", "merged.json"), "[{")
+broken = watcher.merged_prs()
+os.remove(os.path.join(e2e_tmp, "agents-board", "merged.json"))
+check("a broken or missing merged.json gives no merged PR", broken == [] and watcher.merged_prs() == [])
+os.environ["TMPDIR"] = saved_tmp
 # Antigravity session reader: screen cancel line, model label, SQLite summaries + subagents, JSONL transcript, hive_agent.
 check("esc to cancel at the bottom of the screen reads as working",
       watcher.screen_state("done\nesc to cancel   auto · Gemini 4 Neon") == "working")
