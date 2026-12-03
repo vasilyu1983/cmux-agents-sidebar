@@ -1187,7 +1187,7 @@ try:
                                                                 "cafe" + chr(0x301) + " (decomposed)"))
     check("visible text pastes: a dash, an arrow, Cyrillic, an emoji with its selector, an accent made whole by NFC", pasted_ok)
     check("a closing tag, in any letter case or width form, is copied, never pasted, as unsafe-tag",
-          rs_copied("unsafe-tag", "</Worker_Report>", chr(0xFF1C) + "/worker_report>"))
+          rs_copied("unsafe-tag", "</Worker_Report>", chr(0xFF1C) + "/worker_report>", "< /worker_report>", "<" + chr(0xFE0F) + "/worker_report>"))
     check("a hidden character is copied, never pasted, as unsafe-hidden: a combining mark, a bidi mark, Esc, a carriage return, a no-break space",
           rs_copied("unsafe-hidden", "w" + chr(0x303) + "orker", chr(0x202E) + "evil", "an Esc \x1b[201~ here", "a return \r here", "a" + chr(0xA0) + "b"))
     bad = [rs_run(w_tab, w_sid, l_tab, l_ws), rs_run(w_tab, "x;id", l_tab, l_ws, l_sid), rs_run(w_tab, w_sid.upper(), l_tab, l_ws, l_sid),

@@ -1750,9 +1750,10 @@ def report_text(worker_sid, lead_sid):
     reply_id, text = last[0], unicodedata.normalize("NFC", last[1])  # decomposed accents compose and may paste
     who = re.sub(r"[^A-Za-z0-9._-]", "", name)[:24] or "worker"
     # Copied, never pasted: what the owner cannot see before pressing Enter (hidden_chars), a closing tag in any
-    # letter case or width form that could end the wrapper early, or a very long reply.
+    # letter case or width form that could end the wrapper early, or a very long reply. The tag check keeps only
+    # a-z, "_", "<" and "/", so a space or an allowed U+FE0F inside the tag cannot hide it; a false match only copies.
     unsafe = ("unsafe-hidden" if hidden_chars(text)
-              else "unsafe-tag" if "</worker_report" in unicodedata.normalize("NFKC", text).casefold()
+              else "unsafe-tag" if "</worker_report" in re.sub(r"[^a-z_</]", "", unicodedata.normalize("NFKC", text).casefold())
               else "unsafe-long" if len(text.encode()) > 200_000 else "")
     mode = unsafe or ("paste" if lead_status == "idle" else "nolead" if not lead_status else "busy")
     return (f"{mode} {reply_id}\n<worker_report from=\"{who}\">\n"
