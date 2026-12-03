@@ -1791,7 +1791,7 @@ def launches_read(now):
         parts = line.split("\t")
         if (len(parts) == 4 and re.fullmatch(r"[0-9A-Fa-f-]{36}", parts[0]) and PACKET_PATH.fullmatch(parts[1])
                 and re.fullmatch(r"\d{1,3}", parts[2]) and re.fullmatch(r"\d{1,12}", parts[3]) and now - int(parts[3]) < PACKET_SECONDS):
-            found[(parts[1], int(parts[2]))] = parts[0].upper()
+            found[(parts[1], parts[2])] = parts[0].upper()
     return found
 
 
@@ -1801,6 +1801,13 @@ def packets_part(now=None):
     Only the path, the number, the lead's name, the tab of its launch and a cleaned title leave the file; never the
     prompt text. At most 6 packets and 24 items, so the description stays short."""
     now = now or time.time()
+    # /tmp is shared: a packet counts only in a folder of yours that no one else can write.
+    try:
+        folder = os.lstat("/private/tmp/claude")
+    except OSError:
+        return ""
+    if not stat.S_ISDIR(folder.st_mode) or folder.st_uid != os.getuid() or folder.st_mode & 0o022:
+        return ""
     launched = launches_read(now)
     found = []
     for path in sorted(glob.glob("/private/tmp/claude/session-prompts-*.md"), key=lambda p: -os.path.getmtime(p) if os.path.exists(p) else 0)[:6]:
@@ -1817,7 +1824,7 @@ def packets_part(now=None):
         for match in re.finditer(r"^## Session (\d{1,3}):(.*)$", text, re.M):
             # A title keeps letters, digits and plain marks: no " | ", ";", "=" or "·" that would split the description.
             title = " ".join(re.sub(r"[^A-Za-z0-9 .,:()/'-]", " ", match.group(2)).split())[:48]
-            number = int(match.group(1))
+            number = match.group(1)  # as written: agent-run.sh looks for "## Session <n>:" with these digits
             found.append(f"{path}={number}={PACKET_LEADS.get(path, '')}={launched.get((path, number), '')}={title}")
     return "@packets: " + ";".join(found[:24]) if found else ""
 

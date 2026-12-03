@@ -1978,9 +1978,12 @@ const needText = (r, epoch) => {
 function packetRow(entry) {
   const first = entry();
   const menu = startMenus(first.tools, (x, p) => launchPacket(entry(), x, p), "");
+  // The watcher gives the tab id in capitals; focus takes the surface id of that tab, as jump() does.
   const goTab = () => {
-    const w = (data.workspaces() ?? []).find((x) => (x.tabs ?? []).some((t) => t.id === entry().tab));
-    if (w) cmux("surface.focus", { surface_id: entry().tab, workspace_id: w.id });
+    for (const w of data.workspaces() ?? []) {
+      const t = (w.tabs ?? []).find((x) => String(x.id ?? "").toUpperCase() === entry().tab);
+      if (t) return cmux("surface.focus", { surface_id: t.surfaceId || t.id, workspace_id: w.id });
+    }
   };
   return HStack({ spacing: 6 }, [
     VStack({ spacing: 3 }, [
@@ -1994,7 +1997,8 @@ function packetRow(entry) {
     .background("#FFFFFF0A").cornerRadius(10).hoverBackground("#FFFFFF0D")
     .frame({ maxWidth: "infinity" })
     .onTap(goTab)
-    .contextMenu(first.launched && menu.length ? [Menu("Launch Again", menu)] : []);
+    // The right-click menu has the same items, as every other start action of the panel.
+    .contextMenu(!menu.length ? [] : [Menu(first.launched ? "Launch Again" : "Launch", menu)]);
 }
 
 function agentRow(entry) {

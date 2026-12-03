@@ -940,11 +940,14 @@ pk_slug = "test-" + uuid.uuid4().hex[:8]
 pk = f"/private/tmp/claude/session-prompts-{pk_slug}.md"
 pk_link = f"/private/tmp/claude/session-prompts-{pk_slug}-link.md"
 pk_old = f"/private/tmp/claude/session-prompts-{pk_slug}-old.md"
+pk_dash = f"/private/tmp/claude/session-prompts-{pk_slug}-dash.md"
 canary = os.path.join(pk_box, "canary")
 evil = f"Run $(touch {canary}) and `touch {canary}` with 'single' and \"double\" quotes; then | & > < \\ $HOME"
 with open(pk, "w") as fh:
     fh.write(f"# Packet\n\n## COMMON\n\nShared rules.\n\n## Session 1: Build the | widget; a=b · now\n\nWork one.\n\n"
-             f"## Session 2: Shell text\n\n{evil}\n")
+             f"## Session 2: Shell text\n\n{evil}\n\n## Session 03: Leading zero\n\nWork three.\n")
+with open(pk_dash, "w") as fh:
+    fh.write("## COMMON\n--dangerously-skip-permissions\n## Session 1: Dash\n\nWork.\n")
 os.symlink(pk, pk_link)
 shutil.copy(pk, pk_old)
 os.utime(pk_old, (time.time() - 2 * 86400, time.time() - 2 * 86400))
@@ -956,9 +959,10 @@ try:
                  f"{pk_tab}\t{pk}\t1\t{int(time.time()) - 3 * 86400}\n")
     watcher.PACKET_LEADS[pk] = "lead-1"
     part = watcher.packets_part()
-    items = [item for item in part[len("@packets: "):].split(";") if pk_slug in item]
+    items = [item for item in part[len("@packets: "):].split(";") if item.startswith(pk + "=")]
     check("a packet gives one item per Session block: path, number, lead, launch tab and a cleaned title, no prompt text",
-          items == [f"{pk}=1=lead-1==Build the widget a b now", f"{pk}=2=lead-1={pk_tab}=Shell text"] and "Shared" not in part
+          items == [f"{pk}=1=lead-1==Build the widget a b now", f"{pk}=2=lead-1={pk_tab}=Shell text", f"{pk}=03=lead-1==Leading zero"]
+          and "Shared" not in part
           and "touch" not in part)
     check("a linked packet and one older than a day give no card", "-link.md" not in part and "-old.md" not in part)
 
@@ -1011,6 +1015,9 @@ try:
         line = fh.read().split("\t")
     check("the launch is recorded with tab id, path and number only, readable by the owner only",
           line[:3] == [pk_tab, pk, "2"] and os.stat(launches).st_mode & 0o777 == 0o600)
+    check("a first launch makes the cache folder readable by the owner only", os.stat(os.path.dirname(launches)).st_mode & 0o777 == 0o700)
+    code, got = start("codex", "--packet", pk, "03")
+    check("a block number is used as written (03)", code == 0 and got == [(common + "\nWork three.").encode()])
     code, got = start("agy", "--packet", pk, "1")
     check("Antigravity gets -i and the prompt as one argument", code == 0 and got == [b"-i", (common + "\nWork one.").encode()])
     code, got = start("codex", "--packet", pk, "1")
@@ -1018,11 +1025,12 @@ try:
     refused = [start("claude", "--packet", "/tmp/session-prompts-x.md", "1"), start("claude", "--packet", pk_link, "1"),
                start("claude", "--packet", "/private/tmp/claude/../claude/session-prompts-" + pk_slug + ".md", "1"),
                start("claude", "--packet", pk, "9"), start("claude", "--packet", pk, "1;id"), start("claude", "--packet", pk),
-               start("opencode", "--packet", pk, "1"), start("agy"), start("agy", "--which")]
-    check("a wrong path, a link, a missing block, a bad number, another tool and agy without a packet are refused",
+               start("opencode", "--packet", pk, "1"), start("agy"), start("agy", "--which"),
+               start("claude", "--packet", pk_dash, "1")]
+    check("a wrong path, a link, a missing block, a bad number, another tool, agy without a packet and a prompt that starts with - are refused",
           all(code == 2 and got is None for code, got in refused))
 finally:
-    for path in (pk, pk_link, pk_old):
+    for path in (pk, pk_link, pk_old, pk_dash):
         if os.path.lexists(path):
             os.remove(path)
 os.environ["HOME"] = box

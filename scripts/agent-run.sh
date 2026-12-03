@@ -37,6 +37,10 @@ if [ "${1:-}" = "--packet" ]; then
   case "$tool" in claude | codex | agy) ;; *) die "--packet starts claude, codex or agy only" ;; esac
   packet="$2"; block_n="$3"
   [[ "$packet" =~ ^/private/tmp/claude/session-prompts-[A-Za-z0-9._-]+\.md$ ]] || die "the packet must be /private/tmp/claude/session-prompts-<name>.md"
+  # /tmp is shared: only a folder of yours that no one else can write keeps another user from swapping the file.
+  folder_mode="$(ls -ld /private/tmp/claude 2>/dev/null)"
+  ! [ -L /private/tmp/claude ] && [ -O /private/tmp/claude ] && [[ "$folder_mode" =~ ^d....-..-. ]] ||
+    die "/private/tmp/claude must be your folder, writable by you only"
   # -f follows a link, so the link test comes first.
   ! [ -L "$packet" ] && [ -f "$packet" ] || die "the packet is not a regular file"
   [ -O "$packet" ] || die "the packet is not yours"
@@ -48,6 +52,8 @@ if [ "${1:-}" = "--packet" ]; then
   prompt="$(block '^## COMMON')
 
 $session"
+  # A prompt that starts with "-" would read as an option of the tool.
+  case "$prompt" in -*) die "the prompt starts with '-'; put a line of text first under '## COMMON'" ;; esac
   if [ "$tool" = agy ]; then set -- -i "$prompt"; else set -- "$prompt"; fi
 fi
 
@@ -55,8 +61,9 @@ fi
 # packet path, the block number and the time; no prompt text. Outside a cmux tab there is no tab to link.
 note_launch() {
   [ -n "$packet" ] && [[ "${CMUX_SURFACE_ID:-}" =~ ^[0-9A-Fa-f-]{36}$ ]] || return 0
-  mkdir -p "$HOME/.cache/cmux-agents" &&
-    (umask 077 && printf '%s\t%s\t%s\t%s\n' "$CMUX_SURFACE_ID" "$packet" "$block_n" "$(date +%s)" >>"$HOME/.cache/cmux-agents/launches") ||
+  # The folder is made with mode 700, as the watcher makes it; the file with mode 600.
+  (umask 077 && mkdir -p "$HOME/.cache/cmux-agents" &&
+    printf '%s\t%s\t%s\t%s\n' "$CMUX_SURFACE_ID" "$packet" "$block_n" "$(date +%s)" >>"$HOME/.cache/cmux-agents/launches") ||
     echo "agent-run: the launch is not recorded; the panel will not mark it" >&2
 }
 

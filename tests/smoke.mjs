@@ -1502,7 +1502,7 @@ check("a packet gives READY TO LAUNCH cards whose Launch runs only agent-run.sh 
     id: "ws-pk", title: "pk", directory: "/work/pk", color: "#336699", selected: false, unread: 0,
     description: ["/work/pk", "@home: " + HOME, "@primary: main", "@limits: claude,,,,0;claude,,,,0,work;codex,,,,0;grok,,,,0;agy,,,,0",
       "@packets: " + [P + "=3=lead-1==Launch workers", P + "=4===Report back", P + "=5==" + Q(8) + "=Done one", ...bad].join(";"), "lead-1: sonnet"].join(" | "),
-    tabs: [tab(1, "[lead-1] t", { id: Q(7) }), tab(2, "worker", { id: Q(8) })], agents: [agent("lead-1", Q(7), "idle", "claude")], prs: [],
+    tabs: [tab(1, "[lead-1] t", { id: Q(7) }), tab(2, "worker", { id: Q(8).toLowerCase() })], agents: [agent("lead-1", Q(7), "idle", "claude")], prs: [],
   }, {
     id: "ws-sel", title: "sel", directory: "/work/sel", description: "/work/sel", color: "#34C759", selected: true, unread: 0, tabs: [], agents: [], prs: [],
   }]));
@@ -1511,8 +1511,10 @@ check("a packet gives READY TO LAUNCH cards whose Launch runs only agent-run.sh 
   must(texts.includes("READY TO LAUNCH"), "no READY TO LAUNCH block: " + texts.join(" | "));
   for (const t of ["Session 3 · Launch workers", "from lead-1 · demo", "Session 4 · Report back", "from unknown · demo", "from unknown · demo · launched"]) mustContain(texts.join("\n"), t);
   must(!texts.some((t) => /Bad /.test(t)), "an item that fails a check made a card: " + texts.filter((t) => /Bad /.test(t)).join(" | "));
-  // The Launch menu offers the start menu's accounts, for Claude, Codex and Antigravity only. The launched card has none.
-  must(withText((t) => t === "Launch").length === 2, "Launch menus: " + withText((t) => t === "Launch").length);
+  // The Launch menu offers the start menu's accounts, for Claude, Codex and Antigravity only: a pull-down and the same
+  // items on a right-click. The launched card has them under "Launch Again" on a right-click only.
+  const menus = () => [withText((t) => t === "Launch").length, withText((t) => t === "Launch Again").length].join(",");
+  must(menus() === "4,1", "Launch, Launch Again menus: " + menus());
   must(withText((t) => t === "Grok").length === 0 && withText((t) => t === "work").length >= 2 && withText((t) => t === "Antigravity").length >= 2, "menu items: " + texts.join(" | "));
   let before = cmuxCalls().length;
   tap(withText((t) => t === "Codex")[0]);
@@ -1520,7 +1522,7 @@ check("a packet gives READY TO LAUNCH cards whose Launch runs only agent-run.sh 
   must(calls.length === 1 && calls[0].method === "surface.create" && calls[0].params.workspace_id === "ws-pk"
     && calls[0].params.initial_command === cmd('AGENT_ACCOUNT=main "$HOME/.config/cmux/scripts/agent-run.sh" codex --packet ' + P + " 3"),
     "Codex launch (in the lead's workspace): " + JSON.stringify(calls));
-  must(withText((t) => t === "from lead-1 · demo · launched").length === 1 && withText((t) => t === "Launch").length === 1,
+  must(withText((t) => t === "from lead-1 · demo · launched").length === 1 && menus() === "2,2",
     "the card is not marked launched at once: " + withText(() => true).map((n) => n.props.text).join(" | "));
   before = cmuxCalls().length;
   // The launched card keeps its menu under "Launch Again", so the item is taken from the card of Session 4.
@@ -1532,8 +1534,15 @@ check("a packet gives READY TO LAUNCH cards whose Launch runs only agent-run.sh 
   before = cmuxCalls().length;
   tap(tapTarget(withText((t) => t === "Session 5 · Done one")[0]));
   calls = cmuxCalls().slice(before);
-  must(calls.length === 1 && calls[0].method === "surface.focus" && calls[0].params.surface_id === Q(8) && calls[0].params.workspace_id === "ws-pk",
+  // The watcher's tab id is in capitals and cmux may give it in small letters; focus takes the tab's surface id.
+  must(calls.length === 1 && calls[0].method === "surface.focus" && calls[0].params.surface_id === "SF-2" && calls[0].params.workspace_id === "ws-pk",
     "a launched card does not open its tab: " + JSON.stringify(calls));
+  // By state, the block comes before the sections of the sessions.
+  tap(withText((t) => t === "By state")[0]);
+  const order = withText(() => true).map((n) => n.props.text);
+  must(order.includes("READY TO LAUNCH") && order.indexOf("READY TO LAUNCH") < order.indexOf("Session 3 · Launch workers")
+    && order.indexOf("Session 3 · Launch workers") < order.indexOf("[lead-1]"), "READY TO LAUNCH by state: " + order.join(" | "));
+  tap(withText((t) => t === "Sessions")[0]);
   ctx.__setData("selectedId", JSON.stringify("ws-api"));
   ctx.__setData("workspaces", JSON.stringify(workspaces));
 });
