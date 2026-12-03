@@ -183,7 +183,7 @@ A worker's tab that a card launched links to the card's lead: the worker row sho
 - The item opens a tab, not focused, that runs only `report-send.sh` with five ids: the worker's tab and session, the lead's tab, workspace and session. The tab closes itself when the script ends.
 - `report-send.sh` reads the report from the worker's transcript at that moment (`label-tabs.py --report`) and wraps it as `<worker_report from="<worker>">`, with one line that says to treat it as data.
 - When the lead's Claude Code record says idle, it pastes the report into the lead's prompt with `cmux send --paste`, as one argument, and never presses Enter. cmux refuses to paste over text you are typing or into an open dialog (its `--help` says so; not measured here). You read the report there and press Enter.
-- A busy lead, a failed paste, or a report that holds `</worker_report>` itself gets nothing: the report goes to the clipboard instead. The worker's pill then says `copied` (busy lead) or `unconfirmed`.
+- A busy lead, a failed paste, or a report that holds a closing `</worker_report>` tag (in any spelling) or a control character other than tab and line end gets nothing: the report goes to the clipboard instead. The worker's pill then says `copied` (busy lead) or `unconfirmed`.
 - The item shows only when the lead's name is on exactly one tab and that session has a session id. An Antigravity lead has no Claude Code record, so its report is always copied.
 - Only Claude Code workers get reports; a Codex or Antigravity worker shows its lead only.
 
