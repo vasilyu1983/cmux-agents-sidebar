@@ -1496,18 +1496,22 @@ check("a packet gives READY TO LAUNCH cards whose Launch runs only agent-run.sh 
   const P = "/private/tmp/claude/session-prompts-demo.md";
   const Q = (n) => "FFFFFFFF-0000-0000-0000-00000000000" + n;
   const cmd = (run) => "\"$SHELL\" -lic '" + run + "; exec env ${ZDOTDIR:+\"CMUX_ZSH_ZDOTDIR=$ZDOTDIR\"} ${CMUX_SHELL_INTEGRATION_DIR:+\"ZDOTDIR=$CMUX_SHELL_INTEGRATION_DIR\"} \"$SHELL\" -l'";
-  const H = "0123456789abcdef";
+  const H = "0123456789abcdef", H2 = "fedcba9876543210";
+  const P2 = "/private/tmp/claude/session-prompts-other.md";
   const bad = ["/tmp/session-prompts-demo.md=1===" + H + "=Bad path", "/private/tmp/claude/session-prompts-a b.md=1===" + H + "=Bad space",
     "/private/tmp/claude/session-prompts-'q.md=1===" + H + "=Bad quote", P + "=x===" + H + "=Bad number", P + "=1===" + H + "=Bad $(id)",
     P + "=1=a b==" + H + "=Bad lead", P + "=1===0123=Bad hash", P + "=1===" + H + "x=Bad hash 2"];
-  ctx.__setData("workspaces", JSON.stringify([{
+  // h: the hash of every block as the watcher lists it now. P2 is a second packet that the owner never opens.
+  const listed = (h) => ctx.__setData("workspaces", JSON.stringify([{
     id: "ws-pk", title: "pk", directory: "/work/pk", color: "#336699", selected: false, unread: 0,
     description: ["/work/pk", "@home: " + HOME, "@primary: main", "@limits: claude,,,,0;claude,,,,0,work;codex,,,,0;grok,,,,0;agy,,,,0",
-      "@packets: " + [P + "=3=lead-1==" + H + "=Launch workers", P + "=4===" + H + "=Report back", P + "=5==" + Q(8) + "=" + H + "=Done one", ...bad].join(";"), "lead-1: sonnet"].join(" | "),
+      "@packets: " + [P + "=3=lead-1==" + h + "=Launch workers", P + "=4===" + h + "=Report back", P + "=5==" + Q(8) + "=" + h + "=Done one",
+        P2 + "=1===" + h + "=Other work", ...bad].join(";"), "lead-1: sonnet"].join(" | "),
     tabs: [tab(1, "[lead-1] t", { id: Q(7) }), tab(2, "worker", { id: Q(8).toLowerCase() })], agents: [agent("lead-1", Q(7), "idle", "claude")], prs: [],
   }, {
     id: "ws-sel", title: "sel", directory: "/work/sel", description: "/work/sel", color: "#34C759", selected: true, unread: 0, tabs: [], agents: [], prs: [],
   }]));
+  listed(H);
   ctx.__setData("selectedId", JSON.stringify("ws-sel"));
   const texts = withText(() => true).map((n) => n.props.text);
   must(texts.includes("READY TO LAUNCH"), "no READY TO LAUNCH block: " + texts.join(" | "));
@@ -1516,17 +1520,21 @@ check("a packet gives READY TO LAUNCH cards whose Launch runs only agent-run.sh 
   // No tracked session wrote Session 4: its "from unknown" line is orange; a lead's line stays quiet.
   must(withText((t) => t === "from unknown · demo")[0].props.color === ORANGE && withText((t) => t === "from lead-1 · demo")[0].props.color === META,
     "from unknown is not orange, or the lead's line is");
-  // Open Packet shows the file read-only in a new tab, before any launch.
-  must(withText((t) => t === "Open Packet").length === 3, "Open Packet items: " + withText((t) => t === "Open Packet").length);
+  // Open Packet shows the file read-only in a new tab, before any launch: no LESS options from the login shell (-R
+  // would pass colour codes that can hide text), and -U shows control characters.
+  must(withText((t) => t === "Open Packet").length === 4, "Open Packet items: " + withText((t) => t === "Open Packet").length);
   let before0 = cmuxCalls().length;
   tap(withText((t) => t === "Open Packet")[0]);
   const opened = cmuxCalls().slice(before0);
   must(opened.length === 1 && opened[0].method === "surface.create" && opened[0].params.workspace_id === "ws-pk"
-    && opened[0].params.initial_command === cmd("LESSSECURE=1 less -- " + P), "Open Packet: " + JSON.stringify(opened));
+    && opened[0].params.initial_command === cmd("LESS= LESSSECURE=1 less -U -- " + P), "Open Packet: " + JSON.stringify(opened));
   // The Launch menu offers the start menu's accounts, for Claude, Codex and Antigravity only: a pull-down and the same
   // items on a right-click. The launched card has them under "Launch Again" on a right-click only.
   const menus = () => [withText((t) => t === "Launch").length, withText((t) => t === "Launch Again").length].join(",");
-  must(menus() === "4,1", "Launch, Launch Again menus: " + menus());
+  must(menus() === "6,1", "Launch, Launch Again menus: " + menus());
+  // The packets change after the owner opened P: every block now lists H2. Launch of P sends the hash the owner read
+  // (H), so agent-run.sh refuses the changed file; P2 was never opened, so its Launch sends the current hash (H2).
+  listed(H2);
   must(withText((t) => t === "Grok").length === 0 && withText((t) => t === "work").length >= 2 && withText((t) => t === "Antigravity").length >= 2, "menu items: " + texts.join(" | "));
   let before = cmuxCalls().length;
   tap(withText((t) => t === "Codex")[0]);
@@ -1534,7 +1542,7 @@ check("a packet gives READY TO LAUNCH cards whose Launch runs only agent-run.sh 
   must(calls.length === 1 && calls[0].method === "surface.create" && calls[0].params.workspace_id === "ws-pk"
     && calls[0].params.initial_command === cmd('AGENT_ACCOUNT=main "$HOME/.config/cmux/scripts/agent-run.sh" codex --packet ' + P + " 3 " + H),
     "Codex launch (in the lead's workspace): " + JSON.stringify(calls));
-  must(withText((t) => t === "from lead-1 · demo · launched").length === 1 && menus() === "2,2",
+  must(withText((t) => t === "from lead-1 · demo · launched").length === 1 && menus() === "4,2",
     "the card is not marked launched at once: " + withText(() => true).map((n) => n.props.text).join(" | "));
   before = cmuxCalls().length;
   // The launched card keeps its menu under "Launch Again", so the item is taken from the card of Session 4.
@@ -1543,6 +1551,11 @@ check("a packet gives READY TO LAUNCH cards whose Launch runs only agent-run.sh 
   must(calls.length === 1 && calls[0].params.workspace_id === "ws-sel"
     && calls[0].params.initial_command === cmd('"$HOME/.config/cmux/scripts/agent-run.sh" agy --packet ' + P + " 4 " + H),
     "Antigravity launch (no account, selected workspace for an unknown lead): " + JSON.stringify(calls));
+  before = cmuxCalls().length;
+  tap(subtree(tapTarget(withText((t) => t === "Session 1 · Other work")[0])).find((n) => n.props.text === "Codex"));
+  calls = cmuxCalls().slice(before);
+  must(calls.length === 1 && calls[0].params.initial_command === cmd('AGENT_ACCOUNT=main "$HOME/.config/cmux/scripts/agent-run.sh" codex --packet ' + P2 + " 1 " + H2),
+    "Launch of a packet never opened sends the current hash: " + JSON.stringify(calls));
   before = cmuxCalls().length;
   tap(tapTarget(withText((t) => t === "Session 5 · Done one")[0]));
   calls = cmuxCalls().slice(before);

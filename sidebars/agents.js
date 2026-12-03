@@ -1349,14 +1349,16 @@ const leadWs = (lead) => (lead ? (data.workspaces() ?? []).find((w) => (w.tabs ?
 // Launch of a packet card: a tab in the lead's workspace (else the selected one) that runs only
 // "agent-run.sh <tool> --packet <path> <n>", with the account and profile of the chosen item as in launch().
 function launchPacket(pk, item, profile) {
-  if (!PACKET_PATH.test(pk.path) || !/^\d{1,3}$/.test(pk.n) || !/^[0-9a-f]{16}$/.test(pk.hash) || !PACKET_TOOLS.includes(item.tool)) return;
+  // A block that was not in the packet when the owner opened it has no kept hash: no launch until it is opened again.
+  const hash = openedHashes[pk.path] ? openedHashes[pk.path][pk.n] : pk.hash;
+  if (!PACKET_PATH.test(pk.path) || !/^\d{1,3}$/.test(pk.n) || !/^[0-9a-f]{16}$/.test(hash ?? "") || !PACKET_TOOLS.includes(item.tool)) return;
   const who = item.tool === "agy" ? "" : item.acct || accountMarks().primary;
   if (!/^[a-z0-9-]{0,16}$/.test(who)) return;
   if (profile !== undefined && !(LAUNCH.includes(item.tool) && PROFILE.test(profile) && (item.profiles ?? []).includes(profile))) return;
   const wsId = leadWs(pk.lead) || data.selectedId();
   if (!wsId) return;
   const run = (profile ? "AGENT_PROFILE=" + profile + " " : "") + (who ? "AGENT_ACCOUNT=" + who + " " : "")
-    + '"$HOME/.config/cmux/scripts/agent-run.sh" ' + item.tool + " --packet " + pk.path + " " + pk.n + " " + pk.hash;
+    + '"$HOME/.config/cmux/scripts/agent-run.sh" ' + item.tool + " --packet " + pk.path + " " + pk.n + " " + hash;
   const dir = wsDir(wsId);
   cmux("surface.create", { workspace_id: wsId, focus: true, ...(dir ? { working_directory: dir } : {}), initial_command: '"$SHELL" -lic \'' + run + '; ' + STAY_SHELL + '\'' });
   setLaunchedNow({ ...launchedNow(), [pk.path + "#" + pk.n]: true });
@@ -1368,11 +1370,17 @@ function launchPacket(pk, item, profile) {
 // (your PATH), and a shell stays in the tab when the tool ends. "initial_command" checked with `cmux rpc`, 2026-11-15.
 // A profile adds AGENT_PROFILE=<name> (checked by PROFILE, and only for a LAUNCH tool that lists it).
 // Open Packet: a tab that shows the packet in less, read-only (LESSSECURE turns off its editor and shell commands),
-// in the same workspace as Launch. The checked path is the only variable text.
+// in the same workspace as Launch. An empty LESS drops options of the login shell such as -R, so an escape sequence
+// shows as ^[ and cannot hide text; -U shows carriage returns and backspaces too. The checked path is the only variable text.
+// The hashes of the packet's blocks at that moment are kept (in this panel's memory only): a later Launch sends the
+// hash of what the owner read, so agent-run.sh refuses a packet changed since then. Without Open Packet, Launch sends
+// the card's current hash.
+const openedHashes = {}; // packet path -> { block number: hash }
 function openPacket(pk) {
   const wsId = leadWs(pk.lead) || data.selectedId();
   if (!PACKET_PATH.test(pk.path) || !wsId) return;
-  cmux("surface.create", { workspace_id: wsId, focus: true, initial_command: '"$SHELL" -lic \'LESSSECURE=1 less -- ' + pk.path + '; ' + STAY_SHELL + '\'' });
+  openedHashes[pk.path] = Object.fromEntries(packets().filter((p) => p.path === pk.path).map((p) => [p.n, p.hash]));
+  cmux("surface.create", { workspace_id: wsId, focus: true, initial_command: '"$SHELL" -lic \'LESS= LESSSECURE=1 less -U -- ' + pk.path + '; ' + STAY_SHELL + '\'' });
 }
 function launch(wsId, item, profile) {
   const who = item.acct || accountMarks().primary;
