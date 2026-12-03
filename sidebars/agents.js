@@ -265,6 +265,12 @@ function sessionsOf(w) {
         const m = /^sub (\d{1,4})\/(\d{1,4})(?:: (.*))?$/.exec(f);
         if (m) s.subs = { run: Number(m[1]), total: Number(m[2]), names: m[3] ? m[3].split("; ") : [] };
       }
+      else if (f.startsWith("with ")) {
+        // "with app.py ↔ web-9c; db.py ↔ api-3f": the files of an overlap, each with the other session that edits it.
+        // 3 pairs at most; a pair that does not have this form is left out.
+        const pairs = f.slice(5).split("; ").map((p) => p.split(" ↔ ").map((x) => x.trim())).filter((p) => p.length === 2 && p[0] && p[1]);
+        if (pairs.length) s.overlapWith = pairs.slice(0, 3).map((p) => p[0] + " ↔ " + p[1]);
+      }
       else if (/^(err|loop|overlap|silent) /.test(f)) {
         // Health from the watcher: "err 3" failed tool calls and API errors, "loop 6" failed tool calls in a row,
         // "overlap 2" files that another session also edited, "silent 1" subagents with no output for 10 minutes.
@@ -401,7 +407,7 @@ const usualModel = (rows) => {
 // An account keeps its colour, the view by state adds the workspace in its colour, every other pill is neutral.
 function pillsOf(a, sess, w) {
   const out = [];
-  const add = (id, text, color, bg) => { if (text) out.push({ id, text: String(text), color, bg }); };
+  const add = (id, text, color, bg, help) => { if (text) out.push({ id, text: String(text), color, bg, ...(help ? { help } : {}) }); };
   const plain = (id, text) => add(id, text, META, NEUTRAL);
   const wsName = groupName(w);
   if (byState()) add("ws", wsName, w.color || "#8E8E93");
@@ -411,7 +417,8 @@ function pillsOf(a, sess, w) {
   // One health mark at most, loop > overlap > silent. A loop is red, files that another session also edits and
   // silent subagents are yellow: they come before the context pill. The error count is a total of the whole session,
   // so every long session has one: it is in the row details and in the Inside view, not on the row.
-  const health = sess.loop ? ["loop " + sess.loop, RED_TEXT] : sess.overlap ? ["overlap " + sess.overlap, "#FFD60A", NEUTRAL]
+  // The hover of an overlap names each file and the other session.
+  const health = sess.loop ? ["loop " + sess.loop, RED_TEXT] : sess.overlap ? ["overlap " + sess.overlap, "#FFD60A", NEUTRAL, (sess.overlapWith ?? []).join(", ")]
     : sess.silent ? ["silent " + sess.silent, "#FFD60A", NEUTRAL] : null;
   if (health) add("health", ...health);
   add("ctx", sess.ctx >= 80 ? sess.ctx + "%" : "", RED_TEXT);
@@ -433,10 +440,12 @@ function pillsOf(a, sess, w) {
 // The pills have a fixed size, so their total must stay small: a row wider than the panel makes the whole panel
 // wider than its place, and cmux then cuts it on both sides.
 function cappedPills(all) {
-  const short = (p) => (p.text.length > 10 ? { ...p, text: p.text.slice(0, 9) + "…", help: p.text } : p);
+  // A pill with a hover text of its own keeps it after its name.
+  const full = (p) => (p.help ? p.text + ": " + p.help : p.text);
+  const short = (p) => (p.text.length > 10 ? { ...p, text: p.text.slice(0, 9) + "…", help: full(p) } : p);
   if (all.length <= 2) return all.map(short);
   const rest = all.slice(2);
-  return [...all.slice(0, 2).map(short), { id: "more", text: "+" + rest.length, color: META, bg: NEUTRAL, help: rest.map((p) => p.text).join(" · ") }];
+  return [...all.slice(0, 2).map(short), { id: "more", text: "+" + rest.length, color: META, bg: NEUTRAL, help: rest.map(full).join(" · ") }];
 }
 // A one-line row shows 2 bare marks: no tool and no folder. The workspace counts, in the view by state.
 // A row has 3 pill places: cappedPills gives 3 pills at most. Each place is a plain text of the row. A pill in a
@@ -644,7 +653,8 @@ const view = computed(() => {
           // Problems form the "warn" group: amber lines on top of the details, one problem a line, with no label.
           ["errors", sess.err ? many(sess.err, "failed tool call or API error", "failed tool calls or API errors") : "", "warn"],
           ["loop", sess.loop ? many(sess.loop, "failed tool call", "failed tool calls") + " in a row" : "", "warn"],
-          ["overlap", sess.overlap ? many(sess.overlap, "file", "files") + " also edited by another session" : "", "warn"],
+          ["overlap", sess.overlap ? many(sess.overlap, "file", "files") + " also edited by another session"
+            + (sess.overlapWith ? ": " + sess.overlapWith.join(", ") : "") : "", "warn"],
           ["silent", sess.silent ? many(sess.silent, "subagent", "subagents") + " silent for 10 min or more" : "", "warn"],
           ["duplicate", sess.dup ? "duplicate: another live session works in this folder on this branch" : "", "warn"],
           // The tab worked in a lane clone that was deleted: what was not pushed from there is gone.

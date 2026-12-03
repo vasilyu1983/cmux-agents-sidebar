@@ -268,7 +268,7 @@ check("a subagent that is not finished and wrote nothing for 10 minutes is silen
       watcher.subagents_of(SID, dot_claude) == ["sub 1/3: Review", "silent 1"])
 check("the silent count reaches the hive agent as sa, not as the model", watcher.hive_agent(["silent 1"]) == {"k": "claude", "sa": 1})
 check("the new panel fields are never taken as the model",
-      "m" not in watcher.hive_agent(["err 3", "loop 5", "overlap 1", "silent x"]))
+      "m" not in watcher.hive_agent(["err 3", "loop 5", "overlap 1", "with app.py ↔ web-9c", "silent x"]))
 
 # The setup of a made-up start folder, with secret-looking values in its settings files.
 write(os.path.join(space, "CLAUDE.md"), "abc")
@@ -333,6 +333,13 @@ with contextlib.redirect_stderr(errors):
 check("two sessions that edited one file in the last 6 hours overlap on it, an older edit does not",
       "overlap 1" in names[101][3] and "overlap 1" in names[102][3]
       and watcher.INSIDE[SID].get("fo") == [["app.py", "web-9c"]] and watcher.INSIDE[OTHER].get("fo") == [["app.py", "api-3f"]])
+check("an overlap names each file with the other session, for the pill hover and the details",
+      "with app.py ↔ web-9c" in names[101][3] and "with app.py ↔ api-3f" in names[102][3])
+# Separators of the description and of the field go; a pair with an empty side and a repeat go; 3 pairs at most.
+check("the overlap pairs are clean, unique and 3 at most",
+      watcher.overlap_with([("/a/app.py", "web-9c"), ("/b/app.py", "web-9c"), ("/x/a|b;c↔d.py", "n·x"), ("/y/z.py", ""),
+                            ("/1.py", "a"), ("/2.py", "b")]) == ["with app.py ↔ web-9c; abcd.py ↔ nx; 1.py ↔ a"]
+      and watcher.overlap_with([]) == [])
 
 # The hive data: written into the made-up folder, not next to the real script.
 watcher.__file__ = os.path.join(box, "scripts", "label-tabs.py")

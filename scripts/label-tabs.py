@@ -675,6 +675,7 @@ def claude_names():
                 fields.append("dup")
     for pid, shared in file_overlaps({pid: (info[0], info[6]) for pid, info in names.items()}, time.time()).items():
         names[pid][3].append(f"overlap {len({path for path, _other in shared})}")
+        names[pid][3].extend(overlap_with(shared))
         INSIDE.setdefault(names[pid][6], {})["fo"] = [[clean(os.path.basename(path), 60), other] for path, other in shared[:5]]
     return names
 
@@ -692,6 +693,20 @@ def file_overlaps(sessions, now):
         if shared:
             found[pid] = [(path, other) for _at, path, other in sorted(shared, key=lambda item: (-item[0], item[1]))]
     return found
+
+
+def overlap_with(shared):
+    """["with app.py ↔ web-9c; db.py ↔ api-3f"] for the row details and the hover of the "overlap" pill: the files of
+    an overlap, each with the other session, in the order of `shared` ([(path, name of the other session)]), 3 pairs
+    at most; [] when there is none. A file name or session name loses the separators of the description and of this
+    field ("|", "·", ";", "↔") and is cut short; a pair with an empty side is left out."""
+    tidy = lambda text, limit: re.sub(r"[;↔]", "", clean(text, limit)).strip()
+    pairs = []
+    for path, other in shared:
+        pair = (tidy(os.path.basename(path), 40), tidy(other, 24))
+        if all(pair) and pair not in pairs:
+            pairs.append(pair)
+    return ["with " + "; ".join(f"{name} ↔ {who}" for name, who in pairs[:3])] if pairs else []
 
 
 def ended_tabs(by_id, busy, past):
@@ -981,7 +996,7 @@ def hive_agent(fields):
         elif re.fullmatch(r"tool [a-z][a-z0-9-]{0,11}", field):
             agent["k"] = field[5:]
         elif not field.startswith(("cold ", "waits ", "comp ", "next ", "ahead ", "wrong ", "prompt ", "title ", "screen ", "state ", "tool ", "tok ",
-                                   "err ", "loop ", "overlap ", "silent ", "profile ", "sess ", "brief ", "last ", "dir ", "home ")) \
+                                   "err ", "loop ", "overlap ", "with ", "silent ", "profile ", "sess ", "brief ", "last ", "dir ", "home ")) \
                 and field not in ("dup", "ended", "gone", "safe") and "m" not in agent:
             agent["m"] = field
     return agent

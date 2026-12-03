@@ -853,10 +853,10 @@ check("with no session at all the list says \"No sessions yet\"", () => {
 const N = (n) => "BBBBBBBB-0000-0000-0000-00000000000" + n;
 const newDescription = ["new",
   "h-loop: sonnet · loop 6 · overlap 2 · silent 1 · err 3",
-  "h-over: sonnet · overlap 2 · silent 1 · err 3",
+  "h-over: sonnet · overlap 2 · with app.py ↔ api-3f; db.py ↔ web-2b · silent 1 · err 3",
   "h-silent: sonnet · silent 1 · err 3",
   "h-err: sonnet · err 3",
-  "h-bad: sonnet · err 0 · loop x · overlap 10000 · silent -1 · err 3.5 · loop 05",
+  "h-bad: sonnet · err 0 · loop x · overlap 10000 · silent -1 · err 3.5 · loop 05 · with app.py · with  ↔ x",
   // Its turn ended and a subagent runs: cmux reports it as needs_input, with the plain wait reason "input".
   "h-agents: sonnet · waits input · sub 1/2: Explore repo",
   // A permission ask counts, whatever its subagents do.
@@ -886,6 +886,8 @@ check("health marks: one per row, loop > overlap > silent, in red, yellow and ye
   must(mark("loop 6").length === 1 && mark("loop 6")[0].props.color === "#FF6B61", "h-loop has no red loop 6 pill");
   must(rowText("h-loop").filter((t) => /^(loop|overlap|silent|err) \d/.test(t)).length === 1, "h-loop shows more than one health mark: " + rowText("h-loop").join(" | "));
   must(mark("overlap 2").length === 1 && mark("overlap 2")[0].props.color === YELLOW && rowText("h-over").includes("overlap 2"), "h-over has no yellow overlap 2 pill, or another row has one");
+  // The hover of the overlap pill names each file with the other session that edits it.
+  must(mark("overlap 2")[0].props.help === "app.py ↔ api-3f, db.py ↔ web-2b", "the overlap pill hover is " + JSON.stringify(mark("overlap 2")[0].props.help));
   must(mark("silent 1").length === 1 && mark("silent 1")[0].props.color === YELLOW && rowText("h-silent").includes("silent 1"), "h-silent has no yellow silent 1 pill, or another row has one");
   // The error count is a total of the whole session: every long session has one, so it is not a mark on the row.
   must(mark("err 3").length === 0, "a row shows the err total as a pill");
@@ -895,6 +897,8 @@ check("health fields with a bad value are left out, and none is taken for the mo
   // Both rows use sonnet, the usual model of their group, so the band names it once and the rows leave it out.
   must(withText((t) => t === "sonnet").length >= 1 && !rowText("h-bad").includes("sonnet"), "a health field took the place of the model");
   must(withText((t) => /^(loop|overlap|silent|err)$/.test(t)).length === 0, "a health field shows in the model column");
+  // A "with" field without a "file ↔ session" pair adds nothing, and no "with" field is ever a model.
+  must(withText((t) => t.startsWith("with ") || t.includes("↔")).length === 0, "a \"with\" field shows on a row");
 });
 check("a session on its agents is not in NEEDS YOU and shows \"agents running\"; a permission ask still counts", () => {
   must(withText((t) => t === "[h-agents]").length === 1, "h-agents shows in the NEEDS YOU block");
@@ -919,9 +923,13 @@ check("the unseen mark clears when the owner focuses the tab, and stays clear af
 });
 check("the detail lines name each health field in full; a bad value adds no line", () => {
   tap(subtree(cardOf("h-bad")).find((n) => n.props.text === "›"));
-  must(!textOf().includes("failed tool") && !textOf().includes("also edited"), "h-bad has a health detail line");
+  must(!textOf().includes("failed tool") && !textOf().includes("also edited") && !textOf().includes("↔"), "h-bad has a health detail line");
   tap(subtree(cardOf("h-loop")).find((n) => n.props.text === "›"));
   for (const l of ["6 failed tool calls in a row", "2 files also edited by another session", "1 subagent silent for 10 min or more", "3 failed tool calls or API errors"]) mustContain(textOf(), l);
+  must(!textOf().includes("↔"), "h-loop names files it has no pairs for");
+  // h-over has the pairs: its amber line names each file with the other session.
+  tap(subtree(cardOf("h-over")).find((n) => n.props.text === "›"));
+  mustContain(textOf(), "2 files also edited by another session: app.py ↔ api-3f, db.py ↔ web-2b");
   // Problems stand first, in amber, one a line, with no label: the eye lands on them before the facts.
   must(withText((t) => t === "6 failed tool calls in a row").length >= 1 && withText((t) => t === "6 failed tool calls in a row").every((n) => n.props.color === "#F5A524" && n.props.font === 11.5), "a problem line is not an 11.5 pt amber line");
   must(withText((t) => t === "errors" || t === "loop" || t === "overlap" || t === "silent").length === 0, "a problem line still has a label");
