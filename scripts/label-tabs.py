@@ -99,9 +99,22 @@ SCREEN_LINES = 30
 # The working line and a menu are tested in the last lines with text only: the live part of the interface sits at
 # the bottom, and a line further up is output of an earlier turn that can quote the same words.
 SCREEN_LIVE = 12
-# Fixed interface lines only; no screen text is kept or shown. Codex prints "• Working (12s • esc to interrupt)",
-# Antigravity prints "esc to cancel".
-SCREEN_WORKING = re.compile(r"\besc to (?:interrupt|cancel)\b", re.I)
+# Fixed interface lines only; no screen text is kept or shown. A busy line is tested before a menu or a prompt, so the
+# boxes and lists that a busy tool keeps on screen do not read as an ask. Busy rules adapted from ADECK-02
+# (asheshgoplani/agent-deck@0b4bc1d2:internal/tmux/detector.go, MIT License, Copyright (c) 2025 Ashesh Goplani) and
+# AOE-01 (agent-of-empires@80187d72:src/tmux/status_detection.rs, MIT License, Copyright (c) 2026 Nathan Brake).
+# Codex prints "• Working (12s • esc to interrupt)" or "ctrl+c to interrupt", Antigravity "esc to cancel", OpenCode
+# "esc interrupt"; a braille spinner starts a busy status line ("⠋ Generating").
+SCREEN_WORKING = re.compile(r"\besc to (?:interrupt|cancel)\b|\besc interrupt\b|\bctrl\+c to interrupt\b|^\s*[⠋⠙⠹⠸⠼⠴⠦⠧⠇⠏]\s*\w", re.I)
+# A dialog hint names esc as one choice ("Press enter to confirm or esc to cancel" under a Codex approval): not busy.
+SCREEN_CHOICE = re.compile(r"\benter to (?:confirm|select|submit)\b", re.I)
+# OpenCode only: its task words and "esc to exit", and a pulse frame (█ ▓ ▒ ░) when no prompt hint shows. A pulse
+# char counts only as a word of its own, so the block letters of the OpenCode logo do not.
+OPENCODE_WORKING = re.compile(r"\b(?:Thinking|Generating|Building tool call|Waiting for tool response)\.\.\.|\besc to exit\b")
+OPENCODE_PULSE = re.compile(r"(?:^|\s)[█▓▒░](?:\s|$)")
+OPENCODE_PROMPT = re.compile(r"enter submit|esc dismiss|press enter to send|Ask anything")
+# Colour and title codes, removed before any match: a colour code between "esc" and "interrupt" splits the words.
+ANSI = re.compile(r"\x1b\[[0-9;?]*[ -/]*[@-~]|\x1b\][^\x07\x1b]*(?:\x07|\x1b\\)")
 # A permission or option menu: a first option line ("› 1. Yes, proceed") and a line that offers to allow.
 SCREEN_MENU = re.compile(r"^\s*(❯|›|>)?\s*1\.\s")
 SCREEN_ALLOW = re.compile(r"\b(yes|allow|approve)\b", re.I)
@@ -581,11 +594,16 @@ def transcript_marks(sid, home):
             + ([f"prompt {prompt}"] if prompt else []) + ([f"title {title}"] if title else []) + marks)
 
 
-def screen_state(text):
-    """"working", "asks" or "idle" for the text of a tab, from the fixed lines of the tool's interface in the last
-    SCREEN_LIVE lines with text of its last SCREEN_LINES lines. A line that says how to interrupt wins over a menu. The text itself is not kept."""
-    lines = [line for line in text.splitlines()[-SCREEN_LINES:] if line.strip()][-SCREEN_LIVE:]
-    if any(SCREEN_WORKING.search(line) for line in lines):
+def screen_state(text, tool=""):
+    """"working", "asks" or "idle" for the text of a tab that runs `tool` (a SCREEN_TOOLS name), from the fixed lines
+    of the tool's interface in the last SCREEN_LIVE lines with text of its last SCREEN_LINES lines. Busy first: a busy
+    line wins over a menu and over the prompt box that the tool always shows. The text itself is not kept."""
+    lines = [line for line in ANSI.sub("", text).splitlines()[-SCREEN_LINES:] if line.strip()][-SCREEN_LIVE:]
+    busy = any(SCREEN_WORKING.search(line) and not SCREEN_CHOICE.search(line) for line in lines)
+    if tool == "opencode" and not busy:
+        busy = any(OPENCODE_WORKING.search(line) for line in lines) or (
+            not any(OPENCODE_PROMPT.search(line) for line in lines) and any(OPENCODE_PULSE.search(line) for line in lines))
+    if busy:
         return "working"
     if any(SCREEN_MENU.match(line) for line in lines) and any(SCREEN_ALLOW.search(line) for line in lines):
         return "asks"
@@ -593,9 +611,9 @@ def screen_state(text):
 
 
 def screen_marks(keys, by_id):
-    """tab id -> "working" (or "asks", "idle") for each tab id in `keys`: one read-screen call per tab. A failed
-    call skips its tab and names only the tab ref; after a call that cannot run or times out, no other tab is read
-    in this pass."""
+    """tab id -> "working" (or "asks", "idle") for each tab id of `keys` (tab id -> its SCREEN_TOOLS tool): one
+    read-screen call per tab. A failed call skips its tab and names only the tab ref; after a call that cannot run or
+    times out, no other tab is read in this pass."""
     states = {}
     for key in sorted(keys):
         ref = by_id[key][0]
@@ -607,7 +625,7 @@ def screen_marks(keys, by_id):
         if shown.returncode != 0:
             print(f"label-tabs: screen not read for {ref}: exit {shown.returncode}", file=sys.stderr)
             continue
-        states[key] = screen_state(shown.stdout)
+        states[key] = screen_state(shown.stdout, keys[key])
     return states
 
 
@@ -2306,7 +2324,7 @@ def main():
     models = {}  # workspace ref -> ["api-3f: Fable 5.2 high", ...]
     past = []  # (surface id, session id, name, state, fields) per live Claude Code session, for the history
     board_runs = False
-    screen_keys = set()  # surface ids of tabs that run a tool of SCREEN_TOOLS
+    screen_keys = {}  # surface id -> the tool of SCREEN_TOOLS that runs in that tab
     agy_pids = {}  # surface id -> pid of a live agy process
     codex_tabs = {}  # Codex folder -> surface ids of the tabs that run Codex with it (a wrapper and its program share one)
     tab_profiles = {}  # surface id -> the start profile of the tool in that tab ("sandbox")
@@ -2324,8 +2342,9 @@ def main():
             tab_profiles[key] = profile.group(1)
         # The tool is the program, or the script that an interpreter runs ("node /opt/bin/opencode").
         programs = [os.path.basename(word) for word in command.split(" ", 2)[:2]]
-        if any(program == tool or program.startswith(tool + "-") for program in programs for tool in SCREEN_TOOLS):
-            screen_keys.add(key)
+        screen_tool = next((tool for program in programs for tool in SCREEN_TOOLS if program == tool or program.startswith(tool + "-")), "")
+        if screen_tool:
+            screen_keys.setdefault(key, screen_tool)
         if programs[0] == "agy":
             agy_pids[key] = pid
         tool = next((tool for program in programs for tool in OVERLAP_TOOLS if program == tool or program.startswith(tool + "-")), "")
@@ -2364,7 +2383,7 @@ def main():
             print(tabs[asked[0][1]][0], asked[0][1])
         return
     # A tab with a Claude Code session has the session's state; a tab outside a workspace has no description.
-    states = screen_marks({key for key in screen_keys - set(labels) if key in by_id and by_id[key][2]}, by_id)
+    states = screen_marks({key: tool for key, tool in screen_keys.items() if key not in labels and key in by_id and by_id[key][2]}, by_id)
     agy_live = agy_marks(agy_pids, by_id, states, set(labels))
     agy_keys = set()
     for key, cid, name, waits, stalled, fields, status, since, folder, title in agy_live:
@@ -2406,7 +2425,7 @@ def main():
             [f"profile {tab_profiles[key]}"] if key in tab_profiles else []) + (marks.get(key, []) if key in tool_tabs else [])
         models.setdefault(by_id[key][2], []).append(f"{key}: " + " · ".join(fields))
     # A tab whose session has gone: one part with its session id, title, folder and account, for the panel.
-    ended = ended_tabs(by_id, set(labels) | screen_keys | set().union(*codex_tabs.values()), past)
+    ended = ended_tabs(by_id, set(labels) | set(screen_keys) | set().union(*codex_tabs.values()), past)
     for key, (_name, sid, title, folder, home, last, brief) in ended.items():
         if by_id[key][2]:
             models.setdefault(by_id[key][2], []).append(ended_part(key, sid, title, folder, home, last, brief))

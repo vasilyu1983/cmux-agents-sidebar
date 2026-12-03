@@ -501,6 +501,26 @@ check("a working line quoted in old output, above the live part, does not read a
 check("a permission menu at the bottom reads as asks", watcher.screen_state("\n".join(old + ["Run the command?", "› 1. Yes, proceed", "  2. No"])) == "asks")
 check("a numbered list in old output with an allow word does not read as asks",
       watcher.screen_state("\n".join(["1. yes, we allow it"] + old + ["> "])) == "idle")
+# Busy first (ADECK-02, AOE-01): a busy line wins over a list with an allow word and over the prompt box that a tool
+# always shows, so a busy tab never counts as waiting on its owner.
+listing = ["Plan:", "1. Yes, allow the migration", "2. Keep the old table"]
+screen = lambda lines, tool: watcher.screen_state("\n".join(old + lines), tool)
+check("OpenCode's esc interrupt bar wins over a numbered list with an allow word",
+      screen(listing + ["⬝⬝⬝⬝⬝⬝⬝⬝  esc interrupt"], "opencode") == "working")
+check("a colour code inside the bar does not hide it",
+      screen(listing + ["\x1b[38;2;238;238;238mesc \x1b[38;2;128;128;128minterrupt\x1b[0m"], "opencode") == "working")
+check("ctrl+c to interrupt and a braille spinner line read as working for any screen tool",
+      screen(listing + ["ctrl+c to interrupt"], "codex") == "working" and screen(listing + ["⠋ Generating"], "grok") == "working")
+check("OpenCode task words read as working", screen(listing + ["Building tool call..."], "opencode") == "working")
+pulse = ["  ▓  ", "┃ type here"]
+check("a lone OpenCode pulse frame reads as working with no prompt hint, and idle beside one",
+      screen(pulse, "opencode") == "working" and screen(pulse + ["enter submit"], "opencode") == "idle")
+check("the pulse rule is OpenCode's only, and the block letters of its logo are no pulse",
+      screen(pulse, "codex") == "idle" and screen(["█▀▀█ █▀▀█ █▀▀ █▀▀▄", "┃ type here"], "opencode") == "idle")
+check("the OpenCode prompt box alone reads as idle", screen(["┃ Ask anything", "enter submit"], "opencode") == "idle")
+codex_ask = ["Would you like to run the following command?", "› 1. Yes, proceed (y)",
+             "  2. No, and tell Codex what to do differently (esc)", "Press enter to confirm or esc to cancel"]
+check("a Codex approval whose hint offers esc to cancel reads as asks, not working", screen(codex_ask, "codex") == "asks")
 
 # Antigravity: the status line script keeps the quota windows only, and the watcher turns them into limit items.
 import json, subprocess
@@ -699,10 +719,12 @@ for pid, name, sid, folder in ((201, "main-a1", "aaaaaaaa" + SID[8:], ov("ov-a")
           json.dumps({"name": name, "pid": pid, "sessionId": sid, "cwd": folder, "status": "busy"}))
 tab_id = lambda n: f"EEEEEEEE-0000-0000-0000-00000000000{n}"
 codex = subprocess.Popen(["sleep", "30"], cwd=ov("ov-w"))
+# Tab 4 runs OpenCode (a pid with no process: no folder); its screen shows only a pulse frame, which is busy for
+# OpenCode only, so "screen working" proves that the pass hands each tab's tool to screen_state.
 ps_text = "\n".join([f"201 ttys001 claude CMUX_SURFACE_ID={tab_id(1)}", f"202 ttys002 claude CMUX_SURFACE_ID={tab_id(2)}",
-                     f"{codex.pid} ttys003 codex CMUX_SURFACE_ID={tab_id(3)}"])
+                     f"{codex.pid} ttys003 codex CMUX_SURFACE_ID={tab_id(3)}", f"999999 ttys004 opencode CMUX_SURFACE_ID={tab_id(4)}"])
 e2e_tree = {"windows": [{"ref": "workspace:1", "description": "/work", "panes": [
-    {"ref": f"surface:{n}", "id": tab_id(n), "title": f"t{n}"} for n in (1, 2, 3)]}]}
+    {"ref": f"surface:{n}", "id": tab_id(n), "title": f"t{n}"} for n in (1, 2, 3, 4)]}]}
 described = []
 class Ran:
     def __init__(self, out=""):
@@ -712,6 +734,8 @@ def fake_run(args):
         return Ran(json.dumps(e2e_tree))
     if args[0] == "ps":
         return Ran(ps_text)
+    if args[:2] == ["cmux", "read-screen"]:
+        return Ran("  ▓  \n┃ type here" if "surface:4" in args else "> ")
     if "set-description" in args:
         described.append(args[-1])
     return Ran("{}")
@@ -729,6 +753,8 @@ check("a whole pass puts the git overlap on both sessions and on the Codex tab",
       "overlap 1 · with app.py ↔ main-b2" in parts.get("main-a1", "")
       and "overlap 2 · with app.py ↔ main-a1; new.py ↔ codex tab" in parts.get("main-b2", "")
       and "overlap 1 · with new.py ↔ main-b2" in parts.get(tab_id(3), ""))
+check("a whole pass reads the OpenCode tab by its own busy rules, and the Codex tab by the common ones",
+      "screen working" in parts.get(tab_id(4), "") and "screen idle" in parts.get(tab_id(3), ""))
 # Antigravity session reader: screen cancel line, model label, SQLite summaries + subagents, JSONL transcript, hive_agent.
 check("esc to cancel at the bottom of the screen reads as working",
       watcher.screen_state("done\nesc to cancel   auto · Gemini 4 Neon") == "working")
