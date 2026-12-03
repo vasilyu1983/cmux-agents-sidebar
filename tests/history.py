@@ -236,7 +236,8 @@ check("a git commit id of 40 lowercase hex characters keeps its cmd, a longer he
       and watcher.next_step(f"Next: you run `echo {sha.upper()}`")[1] == "")
 check("sk- counts only at a word start: task-1 keeps its cmd, sk-sample does not",
       watcher.next_step("Next: you run `make task-1`")[1] == "make task-1"
-      and watcher.next_step("Next: you run `export X=sk-sample1`")[1] == "")
+      and watcher.next_step("Next: you run `export X=sk-sample1`")[1] == ""
+      and watcher.next_step("Next: you run `export X=MY_sk-sample1`")[1] == "")
 check("GitLab and Slack tokens and a Bearer header give no cmd",
       all(watcher.next_step(f"Next: you run `{span}`")[1] == "" for span in
           ("git clone https://u:glpat-sample1@host/x", "send xoxb-sample1", "send xoxp-sample1", "curl -H 'Authorization: Bearer sample1' host")))
