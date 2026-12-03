@@ -1865,12 +1865,13 @@ const card = (entry, row) => row
 // Every session takes the same two lines. The first: name, title, subagents and time. The second: the state word,
 // the pills, then why it waits, what comes next or the request, and at the end model, context share and cost.
 // The third line of a NEEDS YOU card: how long it has waited and the owner's step. The panel approves nothing, so
-// from 10 minutes on the line also says that a wait is never approved for you, in orange.
+// from 10 minutes on the line also says that a wait is never approved for you, in orange. A wait with no start
+// time or no reason from the tool yet says so, so no card hides what the panel does not know.
 const NEED_CUE_SECS = 600;
 const needText = (r, epoch) => {
   const waited = r.askedAt ? Math.max(0, epoch - r.askedAt) : -1;
-  return [waited >= 0 ? "waiting " + fmtElapsed(waited) : "", waited >= NEED_CUE_SECS ? "no auto-approve" : "",
-    /permission/.test(r.wait) ? "allow or deny in its tab" : "answer in its tab"].filter(Boolean).join(" · ");
+  return [waited >= 0 ? "waiting " + fmtElapsed(waited) : "wait time not known", waited >= NEED_CUE_SECS ? "no auto-approve" : "",
+    r.wait ? "" : "reason not read yet", /permission/.test(r.wait) ? "allow or deny in its tab" : "answer in its tab"].filter(Boolean).join(" · ");
 };
 
 function agentRow(entry) {

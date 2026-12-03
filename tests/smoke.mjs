@@ -998,6 +998,17 @@ check("an ask with no wait reason yet, or a menu on the screen, counts even whil
   must(withText((t) => t === "2 need you").length === 1, "the head count does not count both asks");
   must(rowText("k-idle").includes("agents running"), "the idle session with a running subagent does not show \"agents running\": " + rowText("k-idle").join(" | "));
 });
+// Every NEEDS YOU card says why and since when; what the panel does not know yet, it says it does not know.
+check("a NEEDS YOU card with no wait reason or no start time says so", () => {
+  const cards = () => withText((t) => / in its tab$/.test(t)).map((n) => n.props.text);
+  ctx.__setData("workspaces", JSON.stringify(kidsData(false)));
+  must(cards().includes("waiting 5m · reason not read yet · answer in its tab") && cards().includes("waiting 5m · answer in its tab"),
+    "no reason fallback on the ask without a reason, or one on the ask with a reason: " + cards().join(" | "));
+  const timeless = kidsData(false);
+  timeless[0].agents[0] = agent("k-nowait", K(1), "needs_input", "claude", { sinceEpoch: 0, lastActivityAt: 0 });
+  ctx.__setData("workspaces", JSON.stringify(timeless));
+  must(cards().includes("wait time not known · reason not read yet · answer in its tab"), "no time fallback: " + cards().join(" | "));
+});
 check("when the plain reason arrives, the ask becomes a wait on its agents and its turn end is not seen", () => {
   ctx.__setData("workspaces", JSON.stringify(kidsData(true)));
   must(withText((t) => t === "[k-nowait]").length === 1 && withText((t) => t === "1 need you").length === 1, "k-nowait still shows in NEEDS YOU");
