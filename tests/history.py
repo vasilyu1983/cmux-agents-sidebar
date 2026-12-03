@@ -174,6 +174,38 @@ watcher.TAILS.clear()
 check("one live Codex tab on a folder gets its figure", watcher.codex_marks({codex: {"TAB1"}}, set()) == {"TAB1": ["ctx 40%", "tok 108000"]})
 check("two live Codex tabs on one folder get no figure", watcher.codex_marks({codex: {"TAB1", "TAB2"}}, set()) == {})
 check("a Codex tab that Claude Code labels gets no figure", watcher.codex_marks({codex: {"TAB1"}}, {"TAB1"}) == {})
+# The Next line of a Codex tab: from the last finished turn ("task_complete"), never from an older turn.
+def turn_line(kind, message=None):
+    payload = {"type": kind, "turn_id": "t1"}
+    if kind == "task_complete":
+        payload["last_agent_message"] = message
+    return json.dumps({"timestamp": "2026-01-01T00:00:00Z", "type": "event_msg", "payload": payload}, separators=(",", ":")) + "\n"
+
+
+done_turn = turn_line("task_started") + turn_line("task_complete", "Built the sample.\n\n**Next:** you run `make check`")
+write(rollout, token_line(108_000, 272_000) + done_turn)
+watcher.TAILS.clear()
+cache_before = sorted(os.listdir(os.path.join(box, ".cache", "cmux-agents"))) if os.path.isdir(os.path.join(box, ".cache", "cmux-agents")) else []
+check("one live Codex tab gets the Next line of its last finished turn, cleaned as for Claude Code",
+      watcher.codex_marks({codex: {"TAB1"}}, set()) == {"TAB1": ["ctx 40%", "tok 108000", "next you run make check"]})
+cache_after = sorted(os.listdir(os.path.join(box, ".cache", "cmux-agents"))) if os.path.isdir(os.path.join(box, ".cache", "cmux-agents")) else []
+check("the Codex Next line goes to no cache file", cache_before == cache_after)
+check("two live Codex tabs on one folder get no Next line", watcher.codex_marks({codex: {"TAB1", "TAB2"}}, set()) == {})
+write(rollout, done_turn + turn_line("task_started"))
+watcher.TAILS.clear()
+check("a Codex turn still in progress gives no Next line, not the line of the turn before",
+      watcher.codex_marks({codex: {"TAB1"}}, set()) == {})
+write(rollout, done_turn + turn_line("task_started") + turn_line("task_complete", "Fixed the sample. Nothing else."))
+watcher.TAILS.clear()
+check("a last Codex reply with no Next line gives no field, not an older line",
+      watcher.codex_marks({codex: {"TAB1"}}, set()) == {})
+write(rollout, turn_line("task_started") + turn_line("task_complete", "Next: you " + "x" * 200))
+watcher.TAILS.clear()
+check("a long Codex Next line is cut to the length of the Claude Code one",
+      watcher.codex_marks({codex: {"TAB1"}}, set()) == {"TAB1": ["next you " + "x" * 66]})
+write(rollout, turn_line("task_started") + turn_line("task_complete", None))
+watcher.TAILS.clear()
+check("a finished Codex turn with no message gives no field", watcher.codex_marks({codex: {"TAB1"}}, set()) == {})
 check("a Codex figure reaches the hive agent as x and z, not as the model",
       watcher.hive_agent(["ctx 40%", "tok 108000"]) == {"k": "claude", "x": 40, "z": 108_000})
 

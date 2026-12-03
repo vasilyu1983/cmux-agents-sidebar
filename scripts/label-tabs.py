@@ -1868,8 +1868,38 @@ def codex_context(home):
     return None
 
 
+def codex_next(home):
+    """The cleaned "Next: ..." line of the last finished turn in the newest Codex session file of one Codex folder;
+    "" when none. Codex closes a turn with a "task_complete" event that carries "last_agent_message" and opens one
+    with "task_started". The last of the two decides: a turn still in progress, a last reply with no Next line, or
+    an event that does not parse gives "", never the line of an older turn. The text is kept in memory only."""
+    files = codex_files(home)[:1]
+    try:
+        _seen, lines = codex_tail(files[0]) if files else (0, [])
+    except OSError as error:
+        print(f"label-tabs: codex next: cannot read a session file: {type(error).__name__}", file=sys.stderr)
+        return ""
+    for line in reversed(lines):
+        if '"task_complete"' not in line and '"task_started"' not in line:
+            continue
+        try:
+            payload = json.loads(line).get("payload")
+        except (ValueError, AttributeError):
+            return ""
+        kind = payload.get("type") if isinstance(payload, dict) else None
+        if kind == "task_started":
+            return ""
+        if kind != "task_complete":
+            continue  # the words stand inside another record, such as a reply that quotes them
+        text = payload.get("last_agent_message")
+        found = NEXT_LINE.findall(text) if isinstance(text, str) else []
+        return clean(re.sub(r"[`*_]", "", found[-1]), 70) if found else ""
+    return ""
+
+
 def codex_marks(tabs, claude_keys):
-    """tab id -> ["ctx 40%", "tok 108000"] for a live Codex tab, from codex_context of its Codex folder.
+    """tab id -> ["ctx 40%", "tok 108000", "next you run the tests"] for a live Codex tab, from codex_context and
+    codex_next of its Codex folder.
     tabs: Codex folder -> the ids of the tabs that run Codex with it. Limit: the newest session file of a folder
     can belong to another Codex run of that folder (a second tab, a run outside cmux that the process list does
     not tie to a tab, or a run that ended after this tab's last reply). Nothing ties a file to a tab, so a folder
@@ -1879,9 +1909,10 @@ def codex_marks(tabs, claude_keys):
         if len(keys) != 1 or keys & claude_keys:
             continue
         CODEX_INSIDE[next(iter(keys))] = codex_tools(home)
-        figure = codex_context(home)
-        if figure:
-            found[next(iter(keys))] = [f"ctx {figure[0]}%", f"tok {figure[1]}"]
+        figure, step = codex_context(home), codex_next(home)
+        fields = ([f"ctx {figure[0]}%", f"tok {figure[1]}"] if figure else []) + ([f"next {step}"] if step else [])
+        if fields:
+            found[next(iter(keys))] = fields
     return found
 
 
