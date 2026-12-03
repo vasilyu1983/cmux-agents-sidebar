@@ -174,6 +174,81 @@ watcher.TAILS.clear()
 check("one live Codex tab on a folder gets its figure", watcher.codex_marks({codex: {"TAB1"}}, set()) == {"TAB1": ["ctx 40%", "tok 108000"]})
 check("two live Codex tabs on one folder get no figure", watcher.codex_marks({codex: {"TAB1", "TAB2"}}, set()) == {})
 check("a Codex tab that Claude Code labels gets no figure", watcher.codex_marks({codex: {"TAB1"}}, {"TAB1"}) == {})
+# The Next line of a Codex tab: from the last finished turn ("task_complete"), never from an older turn.
+def turn_line(kind, message=None):
+    payload = {"type": kind, "turn_id": "t1"}
+    if kind == "task_complete":
+        payload["last_agent_message"] = message
+    return json.dumps({"timestamp": "2026-01-01T00:00:00Z", "type": "event_msg", "payload": payload}, separators=(",", ":")) + "\n"
+
+
+done_turn = turn_line("task_started") + turn_line("task_complete", "Built the sample.\n\n**Next:** you run `make check`")
+write(rollout, token_line(108_000, 272_000) + done_turn)
+watcher.TAILS.clear()
+check("one live Codex tab gets the Next line of its last finished turn, cleaned as for Claude Code",
+      watcher.codex_marks({codex: {"TAB1"}}, set()) == {"TAB1": ["ctx 40%", "tok 108000", "next you run make check", "cmd make check"]})
+check("two live Codex tabs on one folder get no Next line", watcher.codex_marks({codex: {"TAB1", "TAB2"}}, set()) == {})
+write(rollout, done_turn + turn_line("task_started"))
+watcher.TAILS.clear()
+check("a Codex turn still in progress gives no Next line, not the line of the turn before",
+      watcher.codex_marks({codex: {"TAB1"}}, set()) == {})
+write(rollout, done_turn + turn_line("task_started") + turn_line("task_complete", "Fixed the sample. Nothing else."))
+watcher.TAILS.clear()
+check("a last Codex reply with no Next line gives no field, not an older line",
+      watcher.codex_marks({codex: {"TAB1"}}, set()) == {})
+write(rollout, turn_line("task_started") + turn_line("task_complete", "Next: you " + "x" * 200))
+watcher.TAILS.clear()
+check("a long Codex Next line is cut to the length of the Claude Code one",
+      watcher.codex_marks({codex: {"TAB1"}}, set()) == {"TAB1": ["next you " + "x" * 66]})
+write(rollout, turn_line("task_started") + turn_line("task_complete", None))
+watcher.TAILS.clear()
+check("a finished Codex turn with no message gives no field", watcher.codex_marks({codex: {"TAB1"}}, set()) == {})
+
+
+def nested_line(kind, turn, root, message=None):
+    record = json.loads(turn_line(kind, message))
+    record["payload"].update(turn_id=turn, root_turn_id=root)
+    return json.dumps(record, separators=(",", ":")) + "\n"
+
+
+write(rollout, nested_line("task_started", "s1", "parent-turn") + nested_line("task_complete", "s1", "parent-turn", "Next: you merge it"))
+watcher.TAILS.clear()
+check("a newest Codex file of a subagent thread (its root turn is in another file) gives no Next line",
+      watcher.codex_marks({codex: {"TAB1"}}, set()) == {})
+write(rollout, nested_line("task_started", "r1", "r1") + nested_line("task_started", "t2", "r1")
+      + nested_line("task_complete", "t2", "r1", "Next: you merge it"))
+watcher.TAILS.clear()
+check("a Codex turn that goes on from a root turn of the same file gives its Next line",
+      watcher.codex_marks({codex: {"TAB1"}}, set()) == {"TAB1": ["next you merge it"]})
+# The command of a Next line that names the owner: the first backtick span, whole, for the Copy button.
+long_cmd = "gh pr merge 3 -R sample/repo --merge --delete-branch && git -C ../sample-repo pull --ff-only origin main"
+check("a cmd keeps the first span whole while the step is cut to 70 characters",
+      watcher.next_step(f"Done.\nNext: you run `{long_cmd}`, then `make b`") == (("you run " + long_cmd)[:70], long_cmd))
+check("a Next line with no span gives no cmd", watcher.next_step("Next: you merge the PR") == ("you merge the PR", ""))
+check("a span over 300 characters gives no cmd", watcher.next_step("Next: you run `" + "a " * 151 + "`")[1] == "")
+check("a span that looks like a secret gives no cmd",
+      watcher.next_step("Next: you run `export SAMPLE_TOKEN=abc`")[1] == ""
+      and watcher.next_step("Next: you run `curl -H sample:QUJDREVGR0hJSktMTU5PUFFSU1RVVldYWVo0`")[1] == "")
+sha = "0123456789abcdef" * 2 + "01234567"
+check("a git commit id of 40 lowercase hex characters keeps its cmd, a longer hex run does not",
+      watcher.next_step(f"Next: you run `gh pr merge 3 -R sample/repo --merge --match-head-commit {sha}`")[1].endswith(sha)
+      and watcher.next_step(f"Next: you run `echo {sha}abcdef12`")[1] == ""
+      and watcher.next_step(f"Next: you run `echo {sha.upper()}`")[1] == "")
+check("sk- counts only at a word start: task-1 keeps its cmd, sk-sample does not",
+      watcher.next_step("Next: you run `make task-1`")[1] == "make task-1"
+      and watcher.next_step("Next: you run `export X=sk-sample1`")[1] == ""
+      and watcher.next_step("Next: you run `export X=MY_sk-sample1`")[1] == "")
+check("an API key header gives no cmd, even with a commit-id-like value",
+      watcher.next_step("Next: you run `curl -H 'X-Api-Key: " + "0123456789abcdef" * 2 + "' host`")[1] == ""
+      and watcher.next_step("Next: you run `curl -H 'DD-API-KEY: 0123abcd' host`")[1] == "")
+check("GitLab and Slack tokens and a Bearer header give no cmd",
+      all(watcher.next_step(f"Next: you run `{span}`")[1] == "" for span in
+          ("git clone https://u:glpat-sample1@host/x", "send xoxb-sample1", "send xoxp-sample1", "curl -H 'Authorization: Bearer sample1' host")))
+check("a span with a description separator gives no cmd: a changed command must not reach Copy",
+      watcher.next_step("Next: you run `gh pr list | head`")[1] == ""
+      and watcher.next_step("Next: you run ` make sample `")[1] == "")
+check("a Next line that does not name the owner gives no cmd", watcher.next_step("Next: the lead runs `make check`")[1] == "")
+check("a cmd field is not taken for the model of the hive agent", watcher.hive_agent(["cmd make check"]) == {"k": "claude"})
 check("a Codex figure reaches the hive agent as x and z, not as the model",
       watcher.hive_agent(["ctx 40%", "tok 108000"]) == {"k": "claude", "x": 40, "z": 108_000})
 
@@ -265,6 +340,16 @@ os.unlink(inside_file)  # a state from before the counts existed: the transcript
 marks = watcher.transcript_marks(SID, dot_claude)
 check("without a counts file the transcript is read again, and nothing counts twice",
       watcher.INSIDE[SID].get("tn") == 5 and "comp 1" in marks and os.path.exists(inside_file))
+with open(mine, "a") as fh:
+    fh.write(line(type="assistant", message={"content": [{"type": "text", "text": "Next: you run `make sample`"}]}))
+first = watcher.transcript_marks(SID, dot_claude)
+again = watcher.transcript_marks(SID, dot_claude)  # nothing new: the command comes back from the .seen file
+check("a Claude Code reply gives its cmd, and the .seen file keeps it for the next pass",
+      "cmd make sample" in first and "cmd make sample" in again and "next you run make sample" in again)
+with open(mine, "a") as fh:
+    fh.write(line(type="user", message={"content": [{"type": "text", "text": "now the docs"}]}))
+check("a new request clears the cmd with the Next line",
+      not any(m.startswith(("cmd ", "next ")) for m in watcher.transcript_marks(SID, dot_claude)))
 
 # A second session edits app.py now (an overlap) and old.py, which the first one edited 7 hours ago (none).
 write(os.path.join(dot_claude, "projects", "p", OTHER + ".jsonl"),
@@ -770,6 +855,9 @@ write(os.path.join(e2e_tmp, "agents-board", "merged.json"), json.dumps([
     {"number": 9, "createdAt": "2026-13-01T10:00:00Z", "mergedAt": "2026-12-02T12:30:00Z"},
     {"number": 10, "createdAt": "2026-12-02T10:00:00Z", "mergedAt": "2026-12-01T10:00:00Z"}, {"number": True}, "junk"]))
 write(os.path.join(e2e_home, ".cache", "cmux-agents", "aaaaaaaa" + SID[8:]), "Opus 5\t42\t3.50\tlane/a1")
+# The Codex tab's last finished turn names a made-up command: after the pass, only the session file may hold it.
+e2e_rollout = os.path.join(e2e_home, ".codex", "sessions", "2026", "01", "01", "rollout-e.jsonl")
+write(e2e_rollout, turn_line("task_started") + turn_line("task_complete", "Next: you run `make sample-e2e-check`"))
 saved_tmp, os.environ["TMPDIR"] = os.environ["TMPDIR"], e2e_tmp
 watcher.DIRTY.clear()
 try:
@@ -785,6 +873,16 @@ check("a whole pass puts the git overlap on both sessions and on the Codex tab",
       "overlap 1 · with app.py ↔ main-b2" in parts.get("main-a1", "")
       and "overlap 2 · with app.py ↔ main-a1; new.py ↔ codex tab" in parts.get("main-b2", "")
       and "overlap 1 · with new.py ↔ main-b2" in parts.get(tab_id(3), ""))
+leaked = []
+for top in (e2e_home, e2e_tmp):
+    for folder, _dirs, names in os.walk(top):
+        for name in names:
+            path = os.path.join(folder, name)
+            with open(path, "rb") as fh:
+                if path != e2e_rollout and b"sample-e2e-check" in fh.read():
+                    leaked.append(path)
+check("a whole pass puts the Codex Next line and cmd on its tab and writes their text to no file",
+      "next you run make sample-e2e-check · cmd make sample-e2e-check" in parts.get(tab_id(3), "") and leaked == [])
 check("a whole pass reads the OpenCode tab by its own busy rules, and the Codex tab by the common ones",
       "screen working" in parts.get(tab_id(4), "") and "screen idle" in parts.get(tab_id(3), ""))
 pass_rows, pass_links, pass_merged = history_args[-1] if history_args else ([], {}, [])
