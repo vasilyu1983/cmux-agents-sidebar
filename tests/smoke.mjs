@@ -209,7 +209,7 @@ check("render shows all four states", () => {
   must(reachable().some((n) => n.props.cornerRadius === 10 && n.props.background === "#BF5AF217"), "no purple fill on the row that finished unseen");
   // A plain working row shows no state word: its blue dot says it.
   must(!rendered.includes("Working"), "a plain working row shows a state word");
-  must(reachable().some((n) => n.props.fill === "#0A84FF"), "no blue dot for the working session");
+  must(reachable().some((n) => n.props.fill === "#4DA3FF"), "no blue dot for the working session");
   // The panel head counts each state in words: one needs you, one working, two idle; one ended while Ended is on.
   for (const t of ["1 need you", "2 working", "2 idle", "2 ended"]) {
     must(withText((x) => x === t).length === 1, "no head count " + JSON.stringify(t));

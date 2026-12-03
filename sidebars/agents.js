@@ -310,7 +310,7 @@ const sessFields = (models, tab) => ({ ...(models[sessionName(tab?.title)] ?? {}
 // glance: color answers "does anything need me?", text answers "what is it?".
 const STATUS = {
   needs_input: { color: "#FF9F0A", label: "Needs input", rank: 0 },
-  working: { color: "#0A84FF", label: "Working", rank: 1 },
+  working: { color: "#4DA3FF", label: "Working", rank: 1 },
   idle: { color: "#34C75990", label: "Idle", rank: 2 },
   ended: { color: "#7f7f7f66", label: "Ended", rank: 3 },
 };
@@ -410,7 +410,7 @@ function pillsOf(a, sess, w) {
   const add = (id, text, color, bg, help) => { if (text) out.push({ id, text: String(text), color, bg, ...(help ? { help } : {}) }); };
   const plain = (id, text) => add(id, text, META, NEUTRAL);
   const wsName = groupName(w);
-  if (byState()) add("ws", wsName, w.color || "#8E8E93");
+  if (byState()) add("ws", wsName, w.color || "#A0A0A5");
   add("wrong", sess.wrong ? "≠ " + sess.wrong : "", ORANGE);
   const alert = PR_ALERT.test(sess.pr ?? "");
   if (alert) add("pr", sess.pr, ORANGE);
@@ -702,7 +702,7 @@ const view = computed(() => {
         wsId: w.id,
         wsSelected: w.selected,
         tabTitle,
-        wsColor: w.color || "#8E8E93",
+        wsColor: w.color || "#A0A0A5",
         tabIndex: tab ? w.tabs.indexOf(tab) : 9999,
         // label-tabs.py marks a busy session with no transcript write for 20 minutes as "[name ?]".
         stalled,
@@ -752,7 +752,7 @@ const view = computed(() => {
       // The project folder names the group. w.title is the title of the focused tab, which reads like one more session.
       // The description starts with the project folder; w.directory follows the focused tab (it read "app" for one project).
       wsTitle: shownName[w.id],
-      wsColor: w.color || "#8E8E93",
+      wsColor: w.color || "#A0A0A5",
       count: rows.length,
       acct: groupAcct,
       model: groupModel,
@@ -780,10 +780,10 @@ const view = computed(() => {
     const SECTIONS = [
       ["NEEDS YOU", "#FF9F0A", (r) => r.look === "needs_input"],
       ["FINISHED · NOT SEEN", "#BF5AF2", (r) => r.done],
-      ["RUNNING", "#0A84FF", (r) => r.look === "working"],
+      ["RUNNING", "#4DA3FF", (r) => r.look === "working"],
       ["RECENT", "#34C759", (r) => r.look === "idle" && !r.done && r.age <= 3600],
-      ["IDLE", "#8E8E93", (r) => r.look === "idle" && !r.done && r.age > 3600],
-      ["ENDED", "#8E8E93", (r) => r.look === "ended"],
+      ["IDLE", "#A0A0A5", (r) => r.look === "idle" && !r.done && r.age > 3600],
+      ["ENDED", "#A0A0A5", (r) => r.look === "ended"],
     ];
     const list = [];
     for (const [title, color, test] of SECTIONS) {
@@ -804,7 +804,7 @@ const view = computed(() => {
   const top = [];
   if (waiting.length) top.push({ key: "h:needs-you", kind: "header", needsYou: true, wsTitle: "NEEDS YOU", wsColor: ORANGE, count: waiting.length }, ...waiting);
   if (pinned.length) {
-    top.push({ key: "h:pinned", kind: "header", needsYou: true, wsTitle: "PINNED", wsColor: "#8E8E93", count: pinned.length });
+    top.push({ key: "h:pinned", kind: "header", needsYou: true, wsTitle: "PINNED", wsColor: "#A0A0A5", count: pinned.length });
     for (const r of pinned) expand(r, top);
   }
   return { rows: [...top, ...out], chips, accts };
@@ -1182,7 +1182,7 @@ function hiveUrl(mark, view, sel) {
           : hiveSubs(sess.subs),
       });
     }
-    ws.push({ n: groupName(w), c: w.color || "#8E8E93", f: mark ? mark.ws === w.id : Boolean(w.selected), a: agents });
+    ws.push({ n: groupName(w), c: w.color || "#A0A0A5", f: mark ? mark.ws === w.id : Boolean(w.selected), a: agents });
   }
   if (!home) return "";
   return "file://" + home + "/.config/cmux/scripts/hive.html#" + encodeURIComponent(JSON.stringify({ t: data.clock()?.epoch ?? 0, v: view ?? "", sel: sel ?? "", ws }));
@@ -1346,7 +1346,7 @@ const cell = (text, width, side) =>
   HStack({ spacing: 0 }, side === "trailing" ? [Spacer(), text.fixedSize()] : [text.fixedSize(), Spacer()]).frame({ width });
 // A workspace colour that shows on a dark panel: a dark colour is mixed with white up to a fixed brightness.
 const seen = (color, floor = 120) => {
-  if (!/^#[0-9A-Fa-f]{6}$/.test(color ?? "")) return floor > 120 ? META : "#8E8E93";
+  if (!/^#[0-9A-Fa-f]{6}$/.test(color ?? "")) return floor > 120 ? META : "#A0A0A5";
   const c = [1, 3, 5].map((i) => parseInt(color.slice(i, i + 2), 16));
   const lum = 0.299 * c[0] + 0.587 * c[1] + 0.114 * c[2];
   if (lum >= floor) return color;
@@ -1915,7 +1915,7 @@ function childRow(entry) {
     HStack({ spacing: 6 }, [
       Text("└").font(10).monospaced().color(META),
       Circle({ size: 5 })
-        .fill(() => (c().running ? "#0A84FF" : "#7f7f7f55")),
+        .fill(() => (c().running ? "#4DA3FF" : "#7f7f7f55")),
       Text(() => c().label || "subagent")
         .font(11).monospaced().lineLimit(1).truncation("tail")
         .color(() => (c().running ? TEXT2 : META)),
