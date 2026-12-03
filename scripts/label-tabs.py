@@ -31,6 +31,8 @@ import glob
 import json
 import os
 import re
+import selectors
+import signal
 import sqlite3
 import subprocess
 import sys
@@ -97,9 +99,22 @@ SCREEN_LINES = 30
 # The working line and a menu are tested in the last lines with text only: the live part of the interface sits at
 # the bottom, and a line further up is output of an earlier turn that can quote the same words.
 SCREEN_LIVE = 12
-# Fixed interface lines only; no screen text is kept or shown. Codex prints "• Working (12s • esc to interrupt)",
-# Antigravity prints "esc to cancel".
-SCREEN_WORKING = re.compile(r"\besc to (?:interrupt|cancel)\b", re.I)
+# Fixed interface lines only; no screen text is kept or shown. A busy line is tested before a menu or a prompt, so the
+# boxes and lists that a busy tool keeps on screen do not read as an ask. Busy rules adapted from ADECK-02
+# (asheshgoplani/agent-deck@0b4bc1d2:internal/tmux/detector.go, MIT License, Copyright (c) 2025 Ashesh Goplani) and
+# AOE-01 (agent-of-empires@80187d72:src/tmux/status_detection.rs, MIT License, Copyright (c) 2026 Nathan Brake).
+# Codex prints "• Working (12s • esc to interrupt)" or "ctrl+c to interrupt", Antigravity "esc to cancel", OpenCode
+# "esc interrupt"; a braille spinner starts a busy status line ("⠋ Generating").
+SCREEN_WORKING = re.compile(r"\besc to (?:interrupt|cancel)\b|\besc interrupt\b|\bctrl\+c to interrupt\b|^\s*[⠋⠙⠹⠸⠼⠴⠦⠧⠇⠏]\s*\w", re.I)
+# A dialog hint names esc as one choice ("Press enter to confirm or esc to cancel" under a Codex approval): not busy.
+SCREEN_CHOICE = re.compile(r"\benter to (?:confirm|select|submit)\b", re.I)
+# OpenCode only: its task words and "esc to exit", and a pulse frame (█ ▓ ▒ ░) when no prompt hint shows. A pulse
+# char counts only as a word of its own, so the block letters of the OpenCode logo do not.
+OPENCODE_WORKING = re.compile(r"\b(?:Thinking|Generating|Building tool call|Waiting for tool response)\.\.\.|\besc to exit\b")
+OPENCODE_PULSE = re.compile(r"(?:^|\s)[█▓▒░](?:\s|$)")
+OPENCODE_PROMPT = re.compile(r"enter submit|esc dismiss|press enter to send|Ask anything")
+# Colour and title codes, removed before any match: a colour code between "esc" and "interrupt" splits the words.
+ANSI = re.compile(r"\x1b\[[0-9;?]*[ -/]*[@-~]|\x1b\][^\x07\x1b]*(?:\x07|\x1b\\)")
 # A permission or option menu: a first option line ("› 1. Yes, proceed") and a line that offers to allow.
 SCREEN_MENU = re.compile(r"^\s*(❯|›|>)?\s*1\.\s")
 SCREEN_ALLOW = re.compile(r"\b(yes|allow|approve)\b", re.I)
@@ -123,6 +138,12 @@ SESSION_TITLES = {}  # session id -> the title of the session, for the names on 
 KINDS = ("tool results", "your messages", "replies", "thinking", "attachments")  # parts of the context, in this order
 EDIT_TOOLS = ("Edit", "Write", "NotebookEdit")
 OVERLAP_SECONDS = 6 * 3600  # two sessions that edited one file in this time overlap on it
+GIT_SECONDS = 3  # one git or lsof call of the overlap check; past it the call's process group is killed
+GIT_BYTES = 1 << 20  # a git status longer than this counts as unknown, never as a cut list
+GIT_CHECKOUTS = 16  # checkouts read with git status in one pass at most
+DIRTY = {}  # checkout top folder -> (repository id, {uncommitted path relative to the top}) or None, for one pass
+# Tools whose tab takes part in the overlap check by the folder its process runs in.
+OVERLAP_TOOLS = SCREEN_TOOLS + tuple(command for _id, command, _folder, _label in EXTRA_TOOLS)
 SILENT_SECONDS = 10 * 60  # a subagent that is not finished and wrote no line for this time is silent
 SILENT_MAX = 2 * 3600  # after this time the subagent was stopped, not stuck: it gets no mark
 LOOP_RUN = 5  # this many failed tool results in a row give the "loop" field
@@ -573,11 +594,16 @@ def transcript_marks(sid, home):
             + ([f"prompt {prompt}"] if prompt else []) + ([f"title {title}"] if title else []) + marks)
 
 
-def screen_state(text):
-    """"working", "asks" or "idle" for the text of a tab, from the fixed lines of the tool's interface in the last
-    SCREEN_LIVE lines with text of its last SCREEN_LINES lines. A line that says how to interrupt wins over a menu. The text itself is not kept."""
-    lines = [line for line in text.splitlines()[-SCREEN_LINES:] if line.strip()][-SCREEN_LIVE:]
-    if any(SCREEN_WORKING.search(line) for line in lines):
+def screen_state(text, tool=""):
+    """"working", "asks" or "idle" for the text of a tab that runs `tool` (a SCREEN_TOOLS name), from the fixed lines
+    of the tool's interface in the last SCREEN_LIVE lines with text of its last SCREEN_LINES lines. Busy first: a busy
+    line wins over a menu and over the prompt box that the tool always shows. The text itself is not kept."""
+    lines = [line for line in ANSI.sub("", text).splitlines()[-SCREEN_LINES:] if line.strip()][-SCREEN_LIVE:]
+    busy = any(SCREEN_WORKING.search(line) and not SCREEN_CHOICE.search(line) for line in lines)
+    if tool == "opencode" and not busy:
+        busy = any(OPENCODE_WORKING.search(line) for line in lines) or (
+            not any(OPENCODE_PROMPT.search(line) for line in lines) and any(OPENCODE_PULSE.search(line) for line in lines))
+    if busy:
         return "working"
     if any(SCREEN_MENU.match(line) for line in lines) and any(SCREEN_ALLOW.search(line) for line in lines):
         return "asks"
@@ -585,9 +611,9 @@ def screen_state(text):
 
 
 def screen_marks(keys, by_id):
-    """tab id -> "working" (or "asks", "idle") for each tab id in `keys`: one read-screen call per tab. A failed
-    call skips its tab and names only the tab ref; after a call that cannot run or times out, no other tab is read
-    in this pass."""
+    """tab id -> "working" (or "asks", "idle") for each tab id of `keys` (tab id -> its SCREEN_TOOLS tool): one
+    read-screen call per tab. A failed call skips its tab and names only the tab ref; after a call that cannot run or
+    times out, no other tab is read in this pass."""
     states = {}
     for key in sorted(keys):
         ref = by_id[key][0]
@@ -599,7 +625,7 @@ def screen_marks(keys, by_id):
         if shown.returncode != 0:
             print(f"label-tabs: screen not read for {ref}: exit {shown.returncode}", file=sys.stderr)
             continue
-        states[key] = screen_state(shown.stdout)
+        states[key] = screen_state(shown.stdout, keys[key])
     return states
 
 
@@ -673,9 +699,6 @@ def claude_names():
         if len(group) > 1:
             for fields in group.values():
                 fields.append("dup")
-    for pid, shared in file_overlaps({pid: (info[0], info[6]) for pid, info in names.items()}, time.time()).items():
-        names[pid][3].append(f"overlap {len({path for path, _other in shared})}")
-        INSIDE.setdefault(names[pid][6], {})["fo"] = [[clean(os.path.basename(path), 60), other] for path, other in shared[:5]]
     return names
 
 
@@ -692,6 +715,185 @@ def file_overlaps(sessions, now):
         if shared:
             found[pid] = [(path, other) for _at, path, other in sorted(shared, key=lambda item: (-item[0], item[1]))]
     return found
+
+
+# run_bounded is adapted from SAGT-04, saphan-agent@3ff7c7e:src/saphan_agent/capture.py, under this licence:
+# MIT License
+#
+# Copyright (c) 2026 Saphan
+#
+# Permission is hereby granted, free of charge, to any person obtaining a copy
+# of this software and associated documentation files (the "Software"), to deal
+# in the Software without restriction, including without limitation the rights
+# to use, copy, modify, merge, publish, distribute, sublicense, and/or sell
+# copies of the Software, and to permit persons to whom the Software is
+# furnished to do so, subject to the following conditions:
+#
+# The above copyright notice and this permission notice shall be included in all
+# copies or substantial portions of the Software.
+#
+# THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR
+# IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY,
+# FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL THE
+# AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER
+# LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
+# OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
+# SOFTWARE.
+class OutputLimitExceeded(Exception):
+    pass
+
+
+def run_bounded(argv, timeout=GIT_SECONDS, max_output_bytes=GIT_BYTES):
+    """(exit code, output bytes) of a command that reads no input; its error output is dropped. Past `timeout`
+    seconds it raises subprocess.TimeoutExpired, past `max_output_bytes` OutputLimitExceeded, and either way it
+    kills the command's whole process group, so a stuck git (a lock, a network folder) leaves nothing behind.
+    Changed from the original: no input to feed, no cwd argument."""
+    process = subprocess.Popen(argv, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL,
+                               start_new_session=True)
+    output, finished = bytearray(), False
+    deadline = time.monotonic() + timeout
+    try:
+        with selectors.DefaultSelector() as selector:
+            selector.register(process.stdout, selectors.EVENT_READ)
+            while selector.get_map():
+                remaining = deadline - time.monotonic()
+                if remaining <= 0:
+                    raise subprocess.TimeoutExpired(argv, timeout)
+                for _key, _events in selector.select(remaining):
+                    chunk = os.read(process.stdout.fileno(), max_output_bytes - len(output) + 1)
+                    if not chunk:
+                        selector.unregister(process.stdout)
+                    else:
+                        output.extend(chunk)
+                        if len(output) > max_output_bytes:
+                            raise OutputLimitExceeded(argv[0])
+        returncode = process.wait(timeout=max(deadline - time.monotonic(), 0.001))
+        finished = True
+        return returncode, bytes(output)
+    finally:
+        if not finished:
+            try:
+                os.killpg(process.pid, signal.SIGKILL)
+            except ProcessLookupError:
+                pass
+            process.wait()
+        process.stdout.close()
+
+
+def checkout_of(folder):
+    """The top folder of the git checkout that holds `folder`: the nearest folder upward with a ".git" entry (a file
+    in a worktree or a submodule). "" outside a checkout. Runs no git."""
+    folder = os.path.realpath(folder)
+    while not os.path.exists(os.path.join(folder, ".git")):
+        if os.path.dirname(folder) == folder:
+            return ""
+        folder = os.path.dirname(folder)
+    return folder
+
+
+def dirty_of(top):
+    """(repository id, {path relative to `top`}) of the uncommitted files of one checkout: changed, staged, deleted
+    and untracked; ignored files are left out. The id is the origin URL, else the shared git folder, so the worktrees
+    and the clones of one repository share it. None when git fails, takes longer than GIT_SECONDS or prints more
+    than GIT_BYTES (a cut list could hide an overlap), and for each checkout past GIT_CHECKOUTS in a pass. Asked once
+    per checkout and pass, so a commit clears its files in the next pass. After a timeout no other checkout is
+    asked in this pass: the key None marks it."""
+    if top in DIRTY:
+        return DIRTY[top]
+    DIRTY[top] = None
+    if None in DIRTY or len(DIRTY) > GIT_CHECKOUTS:
+        return None
+    # The checkout's own config must not run a command: git status would start its core.fsmonitor hook.
+    git = ["git", "-c", "core.fsmonitor=false", "--no-optional-locks", "-C", top]
+    try:
+        code, out = run_bounded(git + ["status", "--porcelain=v1", "-z", "--no-renames", "--untracked-files=all"])
+        _code, repo = run_bounded(git + ["config", "--get", "remote.origin.url"])
+        if not repo.strip():
+            _code, repo = run_bounded(git + ["rev-parse", "--path-format=absolute", "--git-common-dir"])
+    except subprocess.TimeoutExpired:
+        DIRTY[None] = None
+        print(f"label-tabs: git in {top}: no answer in {GIT_SECONDS} s; overlaps from transcripts only", file=sys.stderr)
+        return None
+    except (OSError, OutputLimitExceeded) as err:
+        print(f"label-tabs: git in {top}: {type(err).__name__}; overlaps from transcripts only", file=sys.stderr)
+        return None
+    if code == 0 and repo.strip():
+        DIRTY[top] = (repo.strip().decode(errors="replace"),
+                      {entry[3:].decode(errors="surrogateescape") for entry in out.split(b"\0") if len(entry) > 3})
+    return DIRTY[top]
+
+
+def proc_cwds(pids):
+    """pid -> the folder that the process runs in, from one lsof call; {} when lsof fails."""
+    if not pids:
+        return {}
+    try:
+        _code, out = run_bounded(["lsof", "-a", "-d", "cwd", "-Fn", "-p", ",".join(map(str, sorted(pids)))],
+                                 max_output_bytes=64 * 1024)
+    except (OSError, subprocess.TimeoutExpired, OutputLimitExceeded) as err:
+        print(f"label-tabs: lsof: {type(err).__name__}", file=sys.stderr)
+        return {}
+    found, pid = {}, None
+    for line in out.decode(errors="surrogateescape").splitlines():
+        if line[:1] == "p" and line[1:].isdigit():
+            pid = int(line[1:])
+        elif line[:2] == "n/" and pid in pids:
+            found[pid] = line[1:]
+    return found
+
+
+def overlap_marks(people, now):
+    """id -> ["overlap 2", "with app.py ↔ web-9c; ..."] for each live session or tool tab with a file that another one
+    also changes; a session's hive data gets the pairs as INSIDE[sid]["fo"]. people: id -> (name, session id or "",
+    [folders it works in]).
+    Git: two checkouts of one repository (worktrees, or clones of one origin) with the same path uncommitted in both.
+    This sees every tool, Bash edits too, and ends when either side commits. Git ties a change to a checkout, not to a
+    session, so inside one checkout the transcripts decide: Claude Code sessions that edited one file in the last
+    OVERLAP_SECONDS, kept while git shows the file uncommitted, and kept as they are when the file is outside a
+    checkout or git gave no answer. Two tools that keep no transcript are not compared inside one checkout."""
+    found = {key: [] for key in people}
+    for key, shared in file_overlaps({key: (name, sid) for key, (name, sid, _f) in people.items() if sid}, now).items():
+        for path, other in shared:
+            real = os.path.realpath(path)
+            top = checkout_of(os.path.dirname(real))
+            state = dirty_of(top) if top else None
+            if state is None or os.path.relpath(real, top) in state[1]:
+                found[key].append((real, other))
+    tops = {}  # id -> {checkout top: (repository id, uncommitted paths)}
+    for key, (_name, _sid, folders) in people.items():
+        for folder in folders:
+            top = checkout_of(folder) if folder.startswith("/") else ""
+            state = dirty_of(top) if top else None
+            if state:
+                tops.setdefault(key, {})[top] = state
+    for key, mine in tops.items():
+        for other, theirs in tops.items():
+            for top, (repo, dirty) in mine.items():
+                for top2, (repo2, dirty2) in theirs.items():
+                    if other != key and top2 != top and repo2 == repo:
+                        found[key] += [(os.path.join(top, path), people[other][0]) for path in sorted(dirty & dirty2)]
+    marks = {}
+    for key, pairs in found.items():
+        pairs = list(dict.fromkeys(pairs))
+        if pairs:
+            marks[key] = [f"overlap {len({path for path, _other in pairs})}"] + overlap_with(pairs)
+            if people[key][1]:
+                INSIDE.setdefault(people[key][1], {})["fo"] = [[clean(os.path.basename(path), 60), other] for path, other in pairs[:5]]
+    return marks
+
+
+def overlap_with(shared):
+    """["with app.py ↔ web-9c; db.py ↔ api-3f"] for the row details and the hover of the "overlap" pill: the files of
+    an overlap, each with the other session, in the order of `shared` ([(path, name of the other session)]), 3 pairs
+    at most; [] when there is none. A file name or session name loses the separators of the description and of this
+    field ("|", "·", ";", "↔") and is cut short; a pair with an empty side is left out."""
+    tidy = lambda text, limit: re.sub(r"[;↔]", "", clean(text, limit)).strip()
+    pairs = []
+    for path, other in shared:
+        pair = (tidy(os.path.basename(path), 40), tidy(other, 24))
+        if all(pair) and pair not in pairs:
+            pairs.append(pair)
+    return ["with " + "; ".join(f"{name} ↔ {who}" for name, who in pairs[:3])] if pairs else []
 
 
 def ended_tabs(by_id, busy, past):
@@ -981,7 +1183,7 @@ def hive_agent(fields):
         elif re.fullmatch(r"tool [a-z][a-z0-9-]{0,11}", field):
             agent["k"] = field[5:]
         elif not field.startswith(("cold ", "waits ", "comp ", "next ", "ahead ", "wrong ", "prompt ", "title ", "screen ", "state ", "tool ", "tok ",
-                                   "err ", "loop ", "overlap ", "silent ", "profile ", "sess ", "brief ", "last ", "dir ", "home ")) \
+                                   "err ", "loop ", "overlap ", "with ", "silent ", "profile ", "sess ", "brief ", "last ", "dir ", "home ")) \
                 and field not in ("dup", "ended", "gone", "safe") and "m" not in agent:
             agent["m"] = field
     return agent
@@ -1166,6 +1368,7 @@ HISTORY_SAMPLE_SECONDS = 86400  # the views draw the samples of the last 12 hour
 HISTORY_GAP = 360  # a longer silence of the watcher (sleep, a stopped watcher) ends a block; it passes at least every 5 minutes
 HISTORY_BLOCKS = 20000
 HISTORY_STATES = ("working", "needs_input", "idle")
+HISTORY_PRS = 2000  # rows of PR outcomes kept: PR chips seen on sessions, and merged PRs
 
 
 def subagent_runs(sids):
@@ -1189,14 +1392,16 @@ def subagent_runs(sids):
     return runs
 
 
-def history_step(old, rows, readings, now, runs=()):
+def history_step(old, rows, readings, now, runs=(), links=None, merged=()):
     """The history for the views page after one pass of the watcher.
     old: the history before (any value; a broken one counts as empty).
     rows: (session id, name, workspace name, state, model, context %, cost, account[, compactions, cold cache])
     per live Claude Code session. readings: LIMIT_READINGS of this pass. runs: subagent_runs of this pass.
     Result: {"t": now, "s": {session id: {n, w, m, x, c, u, q, k}}, "b": [[session id, state, start, end], ...],
     "l": [[tool, window, account, used, reset, seen], ...], "p": [[session id, time, context % or None, cost], ...],
-    "e": [[session id, "compact" or "cold", time], ...], "g": [[session id, agent type, start, end], ...]}.
+    "e": [[session id, "compact" or "cold", time], ...], "g": [[session id, agent type, start, end], ...],
+    "r": [[PR number, session id, first seen, last seen, cost then], ...], "m": [[PR number, opened, merged], ...]}.
+    links: session id -> the PR number that its chip shows in this pass. merged: merged_prs() of this pass.
     A block grows while its session keeps its state and the watcher keeps running. p has one sample per session
     and minute at most, and only when a figure changed. e has a mark when the compaction count rose or the prompt
     cache went cold; the first pass that sees a session only notes its figures.
@@ -1214,6 +1419,7 @@ def history_step(old, rows, readings, now, runs=()):
                and p[1] >= now - HISTORY_SAMPLE_SECONDS]
     events = [e for e in old.get("e", []) if isinstance(e, list) and len(e) == 3 and isinstance(e[2], (int, float)) and e[2] >= keep]
     newest = {p[0]: p for p in samples}  # session id -> its newest sample
+    paid_now = {}  # session id -> its whole cost in this pass
     for sid, name, space, state, model, ctx, cost, account, *marks in rows:
         if state not in HISTORY_STATES or not re.fullmatch(SESSION_ID, str(sid)):
             continue
@@ -1229,6 +1435,8 @@ def history_step(old, rows, readings, now, runs=()):
             events.append([sid, "cold", now])
         paid = re.fullmatch(r"\$?(\d{1,6}(?:\.\d{1,2})?)", str(cost))
         share = ctx if isinstance(ctx, int) and not isinstance(ctx, bool) else None
+        if paid:
+            paid_now[sid] = float(paid.group(1))
         if paid or share is not None:
             sample, prior = [sid, now, share, float(paid.group(1)) if paid else None], newest.get(sid)
             if not prior or (prior[2:] != sample[2:] and now - prior[1] >= HISTORY_SAMPLE):
@@ -1260,11 +1468,27 @@ def history_step(old, rows, readings, now, runs=()):
             continue
         seen.add(key)
         limits.append(item)
+    # PR outcomes keep their own rows, apart from the session list, so a PR merged after its session left the history
+    # still has its cost. The cost is the session's whole cost at the last pass that showed the PR's chip on it: the
+    # chip shows once the PR is open, after most of the work. A session that carried two PRs counts for both.
+    whole = lambda v: isinstance(v, int) and not isinstance(v, bool)
+    figure = lambda v: isinstance(v, (int, float)) and not isinstance(v, bool)
+    carried = {(r[0], r[1]): r for r in old.get("r", []) if isinstance(r, list) and len(r) == 5 and whole(r[0])
+               and re.fullmatch(SESSION_ID, str(r[1])) and figure(r[2]) and figure(r[3]) and figure(r[4]) and r[3] >= keep}
+    for sid, number in (links or {}).items():
+        if sid in paid_now and whole(number) and 0 < number < 10**7:
+            row = carried.setdefault((number, sid), [number, sid, now, now, 0.0])
+            row[3], row[4] = now, paid_now[sid]
+    merges = {m[0]: m for m in old.get("m", []) if isinstance(m, list) and len(m) == 3 and all(whole(v) for v in m) and m[2] >= m[1]}
+    for number, opened, merged_at in merged or ():
+        merges[number] = [number, opened, merged_at]
     return {"t": int(now), "s": sessions, "b": blocks[-HISTORY_BLOCKS:], "l": limits[-5000:], "p": samples[-HISTORY_BLOCKS:],
-            "e": events[-2000:], "g": sorted(all_runs, key=lambda r: r[2])[-5000:]}
+            "e": events[-2000:], "g": sorted(all_runs, key=lambda r: r[2])[-5000:],
+            "r": sorted(carried.values(), key=lambda r: r[3])[-HISTORY_PRS:],
+            "m": sorted((m for m in merges.values() if m[2] >= keep), key=lambda m: m[2])[-HISTORY_PRS:]}
 
 
-def write_history(rows):
+def write_history(rows, links=None, merged=()):
     """Keeps history-data.js next to this script: the file that the Timeline, Limits and Rhythm views draw.
     Readable by the owner only. A failure here must never stop the tab labels."""
     folder = os.path.dirname(os.path.abspath(__file__))
@@ -1281,7 +1505,7 @@ def write_history(rows):
     except (OSError, ValueError) as err:
         print(f"label-tabs: history not read, a new one starts: {err}", file=sys.stderr)
     try:
-        data = history_step(old, rows, LIMIT_READINGS, int(time.time()), subagent_runs([row[0] for row in rows]))
+        data = history_step(old, rows, LIMIT_READINGS, int(time.time()), subagent_runs([row[0] for row in rows]), links, merged)
         handle, path = tempfile.mkstemp(dir=folder, prefix=".history-data.")  # mkstemp makes the file with mode 600
         with os.fdopen(handle, "w") as fh:
             fh.write(head + json.dumps(data, separators=(",", ":")).replace("<", "\\u003c") + tail)
@@ -1320,6 +1544,29 @@ def open_prs():
         if found:
             verdicts[int(found.group(1))] = clean(found.group(2), 24)
     return {branch: f"#{number} {verdicts.get(number, 'open')}".strip() for branch, number in heads.items()}
+
+
+def merged_prs():
+    """[(PR number, opened, merged)] from the owner board's merged.json, the answer of
+    `gh pr list --state merged --json number,createdAt,mergedAt`: at most 500 PRs. Only a whole PR number and two UTC
+    times of the exact form "2026-12-01T10:00:00Z" pass, nothing else is kept; a missing or broken file gives []."""
+    try:
+        items = json.loads(board_file("merged.json") or "[]")
+    except ValueError:
+        return []
+    found = []
+    for item in items[:500] if isinstance(items, list) else []:
+        if not isinstance(item, dict):
+            continue
+        number = item.get("number")
+        try:
+            opened, merged = (int(datetime.datetime.strptime(str(item.get(key)), "%Y-%m-%dT%H:%M:%SZ")
+                                  .replace(tzinfo=datetime.timezone.utc).timestamp()) for key in ("createdAt", "mergedAt"))
+        except ValueError:
+            continue
+        if isinstance(number, int) and not isinstance(number, bool) and 0 < number < 10**7 and opened <= merged:
+            found.append((number, opened, merged))
+    return found
 
 
 def subagents_of(sid, home):
@@ -2122,10 +2369,12 @@ def main():
     models = {}  # workspace ref -> ["api-3f: Fable 5.2 high", ...]
     past = []  # (surface id, session id, name, state, fields) per live Claude Code session, for the history
     board_runs = False
-    screen_keys = set()  # surface ids of tabs that run a tool of SCREEN_TOOLS
+    screen_keys = {}  # surface id -> the tool of SCREEN_TOOLS that runs in that tab
     agy_pids = {}  # surface id -> pid of a live agy process
     codex_tabs = {}  # Codex folder -> surface ids of the tabs that run Codex with it (a wrapper and its program share one)
     tab_profiles = {}  # surface id -> the start profile of the tool in that tab ("sandbox")
+    tool_tabs = {}  # surface id -> (tool, pid) of the first process of an OVERLAP_TOOLS tool in that tab
+    part_fields = {}  # pid (Claude Code) or surface id (Antigravity) -> the fields of its part, which overlaps extend
     for line in run(["ps", "eww", "-ax", "-o", "pid=,tty=,command="]).stdout.splitlines():
         board_runs = board_runs or "cmux/scripts/dock-open-prs.sh" in line
         surface = SURFACE_ENV.search(line)
@@ -2138,10 +2387,14 @@ def main():
             tab_profiles[key] = profile.group(1)
         # The tool is the program, or the script that an interpreter runs ("node /opt/bin/opencode").
         programs = [os.path.basename(word) for word in command.split(" ", 2)[:2]]
-        if any(program == tool or program.startswith(tool + "-") for program in programs for tool in SCREEN_TOOLS):
-            screen_keys.add(key)
+        screen_tool = next((tool for program in programs for tool in SCREEN_TOOLS if program == tool or program.startswith(tool + "-")), "")
+        if screen_tool:
+            screen_keys.setdefault(key, screen_tool)
         if programs[0] == "agy":
             agy_pids[key] = pid
+        tool = next((tool for program in programs for tool in OVERLAP_TOOLS if program == tool or program.startswith(tool + "-")), "")
+        if tool and key not in tool_tabs:
+            tool_tabs[key] = (tool, pid)
         if any(program == "codex" or program.startswith("codex-") for program in programs):
             # The Codex folder of the tab: its CODEX_HOME, else the usual folder.
             named = CODEX_ENV.search(line)
@@ -2162,7 +2415,9 @@ def main():
             # The session id (to match a tab with /resume, and the key of a pin) and the brief it started from.
             fields += ([f"sess {sid}"] if re.fullmatch(SESSION_ID, sid or "") else []) + path_fields([("brief", transcript_start(sid)[2] if sid else "")])
             if fields and key in by_id:
-                models.setdefault(by_id[key][2], []).append(f"{name}: " + " · ".join(fields))
+                # Joined into text after the overlap check, which adds to the fields.
+                models.setdefault(by_id[key][2], []).append((f"{name}: ", fields))
+                part_fields[pid] = fields
             labels[key] = f"[{name} !]" if waits else f"[{name} ?]" if stalled else f"[{name}]"
             if waits and key in by_id:
                 waiting.setdefault(by_id[key][2], []).append(f"{name} {waits}")
@@ -2173,7 +2428,7 @@ def main():
             print(tabs[asked[0][1]][0], asked[0][1])
         return
     # A tab with a Claude Code session has the session's state; a tab outside a workspace has no description.
-    states = screen_marks({key for key in screen_keys - set(labels) if key in by_id and by_id[key][2]}, by_id)
+    states = screen_marks({key: tool for key, tool in screen_keys.items() if key not in labels and key in by_id and by_id[key][2]}, by_id)
     agy_live = agy_marks(agy_pids, by_id, states, set(labels))
     agy_keys = set()
     for key, cid, name, waits, stalled, fields, status, since, folder, title in agy_live:
@@ -2185,25 +2440,43 @@ def main():
             SESSION_TITLES[cid] = title
         live.append((key, name, waits, stalled, fields, status, since))
         past.append((key, cid, name, status, fields))
-        models.setdefault(by_id[key][2], []).append(f"{key}: " + " · ".join(fields))
+        models.setdefault(by_id[key][2], []).append((f"{key}: ", fields))
+        part_fields[key] = fields
         labels[key] = f"[{name} !]" if waits else f"[{name} ?]" if stalled else f"[{name}]"
         if waits:
             waiting.setdefault(by_id[key][2], []).append(f"{name} {waits}")
     codex = codex_marks(codex_tabs, set(labels))
+    # Overlaps of every live Claude Code session (also outside a tab), Antigravity session and other tool tab, by the
+    # folders each one works in: a Claude Code session also by the folders of the files it edited lately.
+    now = time.time()
+    people = {pid: (name, sid, [FOLDERS.get(sid, "")] + [os.path.dirname(path) for path, at in EDITS.get(sid, {}).items()
+                                                        if at >= now - OVERLAP_SECONDS])
+              for pid, (name, *_rest, sid) in names.items()}
+    for key, cid, name, *_rest, folder, _title in agy_live:
+        people[key] = (name, cid, [folder])
+    tool_tabs = {key: tool_pid for key, tool_pid in tool_tabs.items() if key not in labels and key in by_id}
+    cwds = proc_cwds({pid for _tool, pid in tool_tabs.values()})
+    for key, (tool, pid) in tool_tabs.items():
+        people[key] = (f"{tool} tab", "", [cwds.get(pid, "")])
+    marks = overlap_marks(people, now)
+    for key, fields in part_fields.items():
+        fields.extend(marks.get(key, []))
     # One part per tab: the panel keeps only the last part of one name.
-    for key in sorted((set(states) - agy_keys) | {key for key in codex if key in by_id and by_id[key][2]}):
+    for key in sorted((set(states) - agy_keys) | {key for key in set(codex) | (set(tool_tabs) & set(marks)) if key in by_id and by_id[key][2]}):
         screen_fields = [f"screen {states[key]}"] if key in states else []
         if key in agy_pids and key in states:
             screen_fields.append(f"state {SCREEN_HIVE[states[key]]}")
         fields = screen_fields + codex.get(key, []) + (
-            [f"profile {tab_profiles[key]}"] if key in tab_profiles else [])
+            [f"profile {tab_profiles[key]}"] if key in tab_profiles else []) + (marks.get(key, []) if key in tool_tabs else [])
         models.setdefault(by_id[key][2], []).append(f"{key}: " + " · ".join(fields))
     # A tab whose session has gone: one part with its session id, title, folder and account, for the panel.
-    ended = ended_tabs(by_id, set(labels) | screen_keys | set().union(*codex_tabs.values()), past)
+    ended = ended_tabs(by_id, set(labels) | set(screen_keys) | set().union(*codex_tabs.values()), past)
     for key, (_name, sid, title, folder, home, last, brief) in ended.items():
         if by_id[key][2]:
             models.setdefault(by_id[key][2], []).append(ended_part(key, sid, title, folder, home, last, brief))
     cache_save()
+    models = {space: [part if isinstance(part, str) else part[0] + " · ".join(part[1]) for part in parts]
+              for space, parts in models.items()}
     set_models(tree, models, strip_segments(board_runs))
     set_needs_you({workspace: ", ".join(sorted(items))[:120] for workspace, items in waiting.items()})
 
@@ -2231,13 +2504,16 @@ def main():
     write_hive(tree, live, titles, {key: (states.get(key), fields) for key, fields in codex.items()},
                {key: (INSIDE.get(sid, {}), FOLDERS.get(sid, ""), SESSION_TITLES.get(sid, "")) for key, sid, *_rest in past})
     tabs, spaces = hive_places(tree, {key: FOLDERS.get(sid, "") for key, sid, *_rest in past})
-    rows = []
+    rows, links = [], {}
     for key, sid, name, status, model in past:
         agent = hive_agent(model)
         space = spaces.get(tabs[key][0], ("", False))[0] if key in tabs else ""
         rows.append((sid, name, space, status, agent.get("m", ""), agent.get("x"), agent.get("c", ""), agent.get("u", ""),
                      agent.get("q", 0), any(field.startswith("cold ") for field in model)))
-    write_history(rows)
+        pr = re.match(r"#(\d{1,7})\b", agent.get("p", ""))  # the PR chip: "#644 needs grant"
+        if pr:
+            links[sid] = int(pr.group(1))
+    write_history(rows, links, merged_prs())
     clean_cache({sid for *_rest, sid in names.values()})
 
 

@@ -296,7 +296,13 @@ function tidyHistory(raw) {
   const e = list(raw.e).slice(-2000).filter((x) => Array.isArray(x) && x.length === 3 && s[x[0]] && (x[1] === "compact" || x[1] === "cold") && num(x[2]));
   const g = list(raw.g).slice(-5000).filter((x) => Array.isArray(x) && x.length === 4 && s[x[0]] && typeof x[1] === "string" && num(x[2]) && num(x[3]) && x[3] >= x[2])
     .map((x) => [x[0], x[1].slice(0, 28), x[2], x[3]]);
-  return { t: num(raw.t) ? raw.t : 0, s, b, l, p, e, g };
+  // r: a PR chip seen on a session [PR, session id, first seen, last seen, cost then]; it outlives the session's
+  // entry in s. m: a merged PR of the owner board [PR, opened, merged].
+  const pr = (v) => Number.isInteger(v) && v > 0 && v < 1e7;
+  const r = list(raw.r).slice(-2000).filter((x) => Array.isArray(x) && x.length === 5 && pr(x[0]) && /^[0-9a-f-]{8,64}$/.test(x[1])
+    && num(x[2]) && num(x[3]) && x[3] >= x[2] && num(x[4]) && x[4] >= 0);
+  const m = list(raw.m).slice(-2000).filter((x) => Array.isArray(x) && x.length === 3 && pr(x[0]) && num(x[1]) && num(x[2]) && x[2] >= x[1]);
+  return { t: num(raw.t) ? raw.t : 0, s, b, l, p, e, g, r, m };
 }
 
 // ---- Shared helpers of the views ----
@@ -426,6 +432,17 @@ function answeredWaits(since) {
   }
   return out.sort((p, q) => p - q);
 }
+// Merged PRs: the board's merged list joined with the PR chips that the history saw on sessions. A PR is watched when
+// a session with a cost showed its chip; its cost is the whole cost of those sessions then, and a session that carried
+// two PRs counts for both. An unwatched PR has no known cost, not $0. Newest merge first.
+function prOutcomes() {
+  const cost = new Map();
+  for (const r of hist.r) cost.set(r[0], (cost.get(r[0]) || 0) + r[4]);
+  const merged = [...hist.m].sort((p, q) => q[2] - p[2]);
+  return { merged, watched: merged.filter((m) => cost.has(m[0])), cost };
+}
+// The median of the Queue view: the lower middle of the sorted list.
+const midOf = (list) => [...list].sort((p, q) => p - q)[Math.floor((list.length - 1) / 2)];
 // A title over a part of a view, with a note at the right.
 function section(svg, y, w, title, note) {
   svg.appendChild(el("text", { class: "sub", x: 2, y: y + 12, style: "font-size:11px;font-weight:700;letter-spacing:.06em;text-transform:uppercase" }, title));
@@ -759,10 +776,23 @@ function drawCost(svg) {
     });
     y += TALL;
   }
+  // Cost per merged PR, over the merged PRs that had a watched session.
+  const outcome = prOutcomes();
+  y = section(svg, y + 14, W, "Merged PRs", outcome.merged.length ? outcome.watched.length + " of " + outcome.merged.length + " merged PRs had a watched session" : "");
+  const prLine = (line, k) => svg.appendChild(el("text", { class: k ? "sub" : "", x: 2, y: y + 10 + k * 18, style: "font-size:12px" }, line));
+  if (!outcome.watched.length) {
+    prLine(outcome.merged.length ? "No merged PR had a session with a cost in the history." : "No merged PRs yet: the owner board has no merged.json (see the README).", 1);
+    y += 32;
+  } else {
+    const spent = outcome.watched.reduce((sum, m) => sum + outcome.cost.get(m[0]), 0);
+    prLine("$" + (spent / outcome.watched.length).toFixed(2) + " per merged PR, $" + spent.toFixed(2) + " for " + outcome.watched.length, 0);
+    outcome.watched.slice(0, 8).forEach((m, k) => prLine("#" + m[0] + " · $" + outcome.cost.get(m[0]).toFixed(2) + " · " + dur(m[2] - m[1]) + " from open to merge · merged " + dayTime(m[2]), k + 1));
+    y += 22 + Math.min(8, outcome.watched.length) * 18;
+  }
   size(svg, W, y + 6);
   const seen = new Set(all.map((x) => modelOf(x.a.m)));
   legendItems = MODELS.filter((m) => seen.has(m) && m[0] !== "mythos").map((m) => [m[1], m[2]]);
-  return "One bar per workspace, one part per session; a paler part is a session closed today, the grey part holds the other sessions. Each session counts with its whole cost, at list price. Click a part or a line to go to its tab."
+  return "One bar per workspace, one part per session; a paler part is a session closed today, the grey part holds the other sessions. Each session counts with its whole cost, at list price. A merged PR costs what its chip's sessions cost; a session with two PRs counts for both. Click a part or a line to go to its tab."
     + coverage(["Claude Code", ...all.map((x) => toolOf(x.a.k))]);
 }
 
@@ -1287,7 +1317,17 @@ function drawRhythm(svg) {
     if (v) svg.appendChild(el("text", { x: cx0 + DW - 12, y: y0 + DH - 14, "text-anchor": "end", style: "font-size:13px;font-weight:600;pointer-events:none;fill:" + color }, dur(v)));
     if (date.getTime() === todayDate.getTime()) svg.appendChild(el("rect", { x: cx0 - 1.5, y: y0 - 1.5, width: DW - 1, height: DH - 1, rx: 8.5, style: "fill:none;stroke:var(--fg);stroke-width:1.5" }));
   }
-  size(svg, gridW, cy + weeks * DH + 6);
+  // Time to merge: from open to merge, for the merged PRs of the owner board in the history (30 days).
+  const outcome = prOutcomes();
+  let end = cy + weeks * DH + 6;
+  if (outcome.merged.length) {
+    end = section(svg, end + 8, gridW, "Time to merge", outcome.merged.length + " merged PRs, 30 days");
+    const mine = outcome.watched.map((m) => m[2] - m[1]);
+    svg.appendChild(el("text", { x: 2, y: end + 10, style: "font-size:12px" }, "median " + dur(midOf(outcome.merged.map((m) => m[2] - m[1]))) + " from open to merge"
+      + (mine.length ? "; " + dur(midOf(mine)) + " for the " + mine.length + " with a watched session" : "")));
+    end += 22;
+  }
+  size(svg, gridW, end);
   legendItems = [["linear-gradient(to right, color-mix(in srgb, " + RAMP + " 30%, var(--card)), " + RAMP + ")", "less to more work: an hour up to " + cellTime(max) + ", a day up to " + dur(dayMax), "ramp"],
     ["var(--fg)", "the current hour and today", "ring"], ["var(--line)", "no history that day", "ring"]];
   return "Agent work per hour for the last " + DAYS + " days, and per day for up to 5 weeks, Claude Code sessions. Two agents that work in one hour count twice."
@@ -1372,7 +1412,7 @@ const store = (key, value) => { try { localStorage.setItem(key, value); } catch 
 let drawn = false;
 const pic = read() || { t: 0, ws: [] };
 const fromLink = pic.ws.length > 0;
-let hist = { t: 0, s: {}, b: [], l: [], p: [], e: [], g: [] };
+let hist = { t: 0, s: {}, b: [], l: [], p: [], e: [], g: [], r: [], m: [] };
 // The link can name a view and a session ("Show in timeline"); else the page opens on the last view.
 let view = VIEWS.some((v) => v[0] === pic.v) ? pic.v : stored("hive-view", "hive");
 if (!VIEWS.some((v) => v[0] === view)) view = "hive";

@@ -265,6 +265,12 @@ function sessionsOf(w) {
         const m = /^sub (\d{1,4})\/(\d{1,4})(?:: (.*))?$/.exec(f);
         if (m) s.subs = { run: Number(m[1]), total: Number(m[2]), names: m[3] ? m[3].split("; ") : [] };
       }
+      else if (f.startsWith("with ")) {
+        // "with app.py ↔ web-9c; db.py ↔ api-3f": the files of an overlap, each with the other session that edits it.
+        // 3 pairs at most; a pair that does not have this form is left out.
+        const pairs = f.slice(5).split("; ").map((p) => p.split(" ↔ ").map((x) => x.trim())).filter((p) => p.length === 2 && p[0] && p[1]);
+        if (pairs.length) s.overlapWith = pairs.slice(0, 3).map((p) => p[0] + " ↔ " + p[1]);
+      }
       else if (/^(err|loop|overlap|silent) /.test(f)) {
         // Health from the watcher: "err 3" failed tool calls and API errors, "loop 6" failed tool calls in a row,
         // "overlap 2" files that another session also edited, "silent 1" subagents with no output for 10 minutes.
@@ -304,7 +310,7 @@ const sessFields = (models, tab) => ({ ...(models[sessionName(tab?.title)] ?? {}
 // glance: color answers "does anything need me?", text answers "what is it?".
 const STATUS = {
   needs_input: { color: "#FF9F0A", label: "Needs input", rank: 0 },
-  working: { color: "#0A84FF", label: "Working", rank: 1 },
+  working: { color: "#4DA3FF", label: "Working", rank: 1 },
   idle: { color: "#34C75990", label: "Idle", rank: 2 },
   ended: { color: "#7f7f7f66", label: "Ended", rank: 3 },
 };
@@ -401,17 +407,18 @@ const usualModel = (rows) => {
 // An account keeps its colour, the view by state adds the workspace in its colour, every other pill is neutral.
 function pillsOf(a, sess, w) {
   const out = [];
-  const add = (id, text, color, bg) => { if (text) out.push({ id, text: String(text), color, bg }); };
+  const add = (id, text, color, bg, help) => { if (text) out.push({ id, text: String(text), color, bg, ...(help ? { help } : {}) }); };
   const plain = (id, text) => add(id, text, META, NEUTRAL);
   const wsName = groupName(w);
-  if (byState()) add("ws", wsName, w.color || "#8E8E93");
+  if (byState()) add("ws", wsName, w.color || "#A0A0A5");
   add("wrong", sess.wrong ? "≠ " + sess.wrong : "", ORANGE);
   const alert = PR_ALERT.test(sess.pr ?? "");
   if (alert) add("pr", sess.pr, ORANGE);
   // One health mark at most, loop > overlap > silent. A loop is red, files that another session also edits and
   // silent subagents are yellow: they come before the context pill. The error count is a total of the whole session,
   // so every long session has one: it is in the row details and in the Inside view, not on the row.
-  const health = sess.loop ? ["loop " + sess.loop, RED_TEXT] : sess.overlap ? ["overlap " + sess.overlap, "#FFD60A", NEUTRAL]
+  // The hover of an overlap names each file and the other session.
+  const health = sess.loop ? ["loop " + sess.loop, RED_TEXT] : sess.overlap ? ["overlap " + sess.overlap, "#FFD60A", NEUTRAL, (sess.overlapWith ?? []).join(", ")]
     : sess.silent ? ["silent " + sess.silent, "#FFD60A", NEUTRAL] : null;
   if (health) add("health", ...health);
   add("ctx", sess.ctx >= 80 ? sess.ctx + "%" : "", RED_TEXT);
@@ -433,10 +440,12 @@ function pillsOf(a, sess, w) {
 // The pills have a fixed size, so their total must stay small: a row wider than the panel makes the whole panel
 // wider than its place, and cmux then cuts it on both sides.
 function cappedPills(all) {
-  const short = (p) => (p.text.length > 10 ? { ...p, text: p.text.slice(0, 9) + "…", help: p.text } : p);
+  // A pill with a hover text of its own keeps it after its name.
+  const full = (p) => (p.help ? p.text + ": " + p.help : p.text);
+  const short = (p) => (p.text.length > 10 ? { ...p, text: p.text.slice(0, 9) + "…", help: full(p) } : p);
   if (all.length <= 2) return all.map(short);
   const rest = all.slice(2);
-  return [...all.slice(0, 2).map(short), { id: "more", text: "+" + rest.length, color: META, bg: NEUTRAL, help: rest.map((p) => p.text).join(" · ") }];
+  return [...all.slice(0, 2).map(short), { id: "more", text: "+" + rest.length, color: META, bg: NEUTRAL, help: rest.map(full).join(" · ") }];
 }
 // A one-line row shows 2 bare marks: no tool and no folder. The workspace counts, in the view by state.
 // A row has 3 pill places: cappedPills gives 3 pills at most. Each place is a plain text of the row. A pill in a
@@ -626,6 +635,9 @@ const view = computed(() => {
         safe: Boolean(sess.ended && sess.safe),
         // A message box in the details: only for a live session of a tool that takes typed text (sendCommand).
         canSend: Boolean(commandsOf(a).send) && !sess.ended && a.status !== "ended",
+        // When the wait began, for a NEEDS YOU card: the state time of cmux for an ask, else the last activity (a menu
+        // read from the screen, where cmux reports no ask).
+        askedAt: sess.look === "needs_input" ? (a.status === "needs_input" && a.sinceEpoch) || a.lastActivityAt || 0 : 0,
         // Why the session waits, and its context share when that is 80% or more (the row shows it in red).
         wait: agentsWait ? "agents running" : sess.look === "needs_input" ? sess.wait ?? "" : "",
         // The menu of the row is built with it, so the key also carries the files of "Open config".
@@ -644,7 +656,8 @@ const view = computed(() => {
           // Problems form the "warn" group: amber lines on top of the details, one problem a line, with no label.
           ["errors", sess.err ? many(sess.err, "failed tool call or API error", "failed tool calls or API errors") : "", "warn"],
           ["loop", sess.loop ? many(sess.loop, "failed tool call", "failed tool calls") + " in a row" : "", "warn"],
-          ["overlap", sess.overlap ? many(sess.overlap, "file", "files") + " also edited by another session" : "", "warn"],
+          ["overlap", sess.overlap ? many(sess.overlap, "file", "files") + " also edited by another session"
+            + (sess.overlapWith ? ": " + sess.overlapWith.join(", ") : "") : "", "warn"],
           ["silent", sess.silent ? many(sess.silent, "subagent", "subagents") + " silent for 10 min or more" : "", "warn"],
           ["duplicate", sess.dup ? "duplicate: another live session works in this folder on this branch" : "", "warn"],
           // The tab worked in a lane clone that was deleted: what was not pushed from there is gone.
@@ -689,7 +702,7 @@ const view = computed(() => {
         wsId: w.id,
         wsSelected: w.selected,
         tabTitle,
-        wsColor: w.color || "#8E8E93",
+        wsColor: w.color || "#A0A0A5",
         tabIndex: tab ? w.tabs.indexOf(tab) : 9999,
         // label-tabs.py marks a busy session with no transcript write for 20 minutes as "[name ?]".
         stalled,
@@ -739,7 +752,7 @@ const view = computed(() => {
       // The project folder names the group. w.title is the title of the focused tab, which reads like one more session.
       // The description starts with the project folder; w.directory follows the focused tab (it read "app" for one project).
       wsTitle: shownName[w.id],
-      wsColor: w.color || "#8E8E93",
+      wsColor: w.color || "#A0A0A5",
       count: rows.length,
       acct: groupAcct,
       model: groupModel,
@@ -751,7 +764,7 @@ const view = computed(() => {
     });
     if (rows.length === 0) idle.push(out.pop());
     // A folded group still reports its waiting sessions to the top block.
-    for (const r of rows) if (r.look === "needs_input") waiting.push({ ...r, key: "n:" + r.key });
+    for (const r of rows) if (r.look === "needs_input") waiting.push({ ...r, key: "n:" + r.key, needsCard: true });
     for (const r of rows) flat.push({ ...r, age: epoch - (r.agent.lastActivityAt ?? epoch) });
     // A pinned session shows in the top block, also while its group is folded, and not a second time in the group.
     for (const r of rows) if (isPinned(w, r)) { r.pinned = true; pinned.push({ ...r, key: "p:" + r.key }); }
@@ -767,17 +780,18 @@ const view = computed(() => {
     const SECTIONS = [
       ["NEEDS YOU", "#FF9F0A", (r) => r.look === "needs_input"],
       ["FINISHED · NOT SEEN", "#BF5AF2", (r) => r.done],
-      ["RUNNING", "#0A84FF", (r) => r.look === "working"],
+      ["RUNNING", "#4DA3FF", (r) => r.look === "working"],
       ["RECENT", "#34C759", (r) => r.look === "idle" && !r.done && r.age <= 3600],
-      ["IDLE", "#8E8E93", (r) => r.look === "idle" && !r.done && r.age > 3600],
-      ["ENDED", "#8E8E93", (r) => r.look === "ended"],
+      ["IDLE", "#A0A0A5", (r) => r.look === "idle" && !r.done && r.age > 3600],
+      ["ENDED", "#A0A0A5", (r) => r.look === "ended"],
     ];
     const list = [];
     for (const [title, color, test] of SECTIONS) {
       const rows = flat.filter(test).sort((x, y) => x.age - y.age);
       if (rows.length === 0) continue;
       list.push({ key: "h:state:" + title, kind: "header", needsYou: true, wsTitle: title, wsColor: color, count: rows.length });
-      for (const r of rows) expand(r, list);
+      // A NEEDS YOU row is a card with a third line (agentRow): a key of its own keeps its template fixed.
+      for (const r of rows) expand(title === "NEEDS YOU" ? { ...r, key: "n:" + r.key, needsCard: true } : r, list);
     }
     return { rows: list, chips, accts };
   }
@@ -790,7 +804,7 @@ const view = computed(() => {
   const top = [];
   if (waiting.length) top.push({ key: "h:needs-you", kind: "header", needsYou: true, wsTitle: "NEEDS YOU", wsColor: ORANGE, count: waiting.length }, ...waiting);
   if (pinned.length) {
-    top.push({ key: "h:pinned", kind: "header", needsYou: true, wsTitle: "PINNED", wsColor: "#8E8E93", count: pinned.length });
+    top.push({ key: "h:pinned", kind: "header", needsYou: true, wsTitle: "PINNED", wsColor: "#A0A0A5", count: pinned.length });
     for (const r of pinned) expand(r, top);
   }
   return { rows: [...top, ...out], chips, accts };
@@ -1168,7 +1182,7 @@ function hiveUrl(mark, view, sel) {
           : hiveSubs(sess.subs),
       });
     }
-    ws.push({ n: groupName(w), c: w.color || "#8E8E93", f: mark ? mark.ws === w.id : Boolean(w.selected), a: agents });
+    ws.push({ n: groupName(w), c: w.color || "#A0A0A5", f: mark ? mark.ws === w.id : Boolean(w.selected), a: agents });
   }
   if (!home) return "";
   return "file://" + home + "/.config/cmux/scripts/hive.html#" + encodeURIComponent(JSON.stringify({ t: data.clock()?.epoch ?? 0, v: view ?? "", sel: sel ?? "", ws }));
@@ -1332,7 +1346,7 @@ const cell = (text, width, side) =>
   HStack({ spacing: 0 }, side === "trailing" ? [Spacer(), text.fixedSize()] : [text.fixedSize(), Spacer()]).frame({ width });
 // A workspace colour that shows on a dark panel: a dark colour is mixed with white up to a fixed brightness.
 const seen = (color, floor = 120) => {
-  if (!/^#[0-9A-Fa-f]{6}$/.test(color ?? "")) return floor > 120 ? META : "#8E8E93";
+  if (!/^#[0-9A-Fa-f]{6}$/.test(color ?? "")) return floor > 120 ? META : "#A0A0A5";
   const c = [1, 3, 5].map((i) => parseInt(color.slice(i, i + 2), 16));
   const lum = 0.299 * c[0] + 0.587 * c[1] + 0.114 * c[2];
   if (lum >= floor) return color;
@@ -1850,8 +1864,25 @@ const card = (entry, row) => row
 
 // Every session takes the same two lines. The first: name, title, subagents and time. The second: the state word,
 // the pills, then why it waits, what comes next or the request, and at the end model, context share and cost.
+// The third line of a NEEDS YOU card: how long it has waited and the owner's step. The panel approves nothing, so
+// from 10 minutes on the line also says that a wait is never approved for you, in orange. A wait with no start
+// time or no reason from the tool yet says so, so no card hides what the panel does not know.
+const NEED_CUE_SECS = 600;
+const needText = (r, epoch) => {
+  const waited = r.askedAt ? Math.max(0, epoch - r.askedAt) : -1;
+  return [waited >= 0 ? "waiting " + fmtElapsed(waited) : "wait time not known", waited >= NEED_CUE_SECS ? "no auto-approve" : "",
+    r.wait ? "" : "reason not read yet", /permission/.test(r.wait) ? "allow or deny in its tab" : "answer in its tab"].filter(Boolean).join(" · ");
+};
+
 function agentRow(entry) {
   const hot = () => entry().look === "needs_input" || entry().stalled;
+  const need = () => needText(entry(), data.clock()?.epoch ?? 0);
+  // Text only: a tap on the card opens the tab, as on any row; there is no approve target.
+  const needLine = entry().needsCard ? [HStack({ spacing: 0 }, [
+    Text(need).font(11).monospaced().lineLimit(1).truncation("tail").help(need)
+      .color(() => (need().includes("no auto-approve") ? ORANGE : META)),
+    Spacer(),
+  ])] : [];
   return card(entry, HStack({ spacing: 6 }, [gutter(entry), VStack({ spacing: 4 }, [
     titleLine(entry),
     // The texts are plain parts of the line: a text inside a wrapper is cut while the line still has space.
@@ -1871,6 +1902,7 @@ function agentRow(entry) {
         .color(() => (entry().ctxWarm ? "#FFD60A" : CTX_INK)), 27, "trailing").marginLeading(5),
       cell(Text(() => entry().costText).font(10).monospaced().lineLimit(1).color(COST_INK), 49, "trailing").marginLeading(5),
     ]).frame({ minHeight: 16 }),
+    ...needLine,
   ]).paddingVertical(4)]));
 }
 
@@ -1883,7 +1915,7 @@ function childRow(entry) {
     HStack({ spacing: 6 }, [
       Text("└").font(10).monospaced().color(META),
       Circle({ size: 5 })
-        .fill(() => (c().running ? "#0A84FF" : "#7f7f7f55")),
+        .fill(() => (c().running ? "#4DA3FF" : "#7f7f7f55")),
       Text(() => c().label || "subagent")
         .font(11).monospaced().lineLimit(1).truncation("tail")
         .color(() => (c().running ? TEXT2 : META)),

@@ -209,7 +209,7 @@ check("render shows all four states", () => {
   must(reachable().some((n) => n.props.cornerRadius === 10 && n.props.background === "#BF5AF217"), "no purple fill on the row that finished unseen");
   // A plain working row shows no state word: its blue dot says it.
   must(!rendered.includes("Working"), "a plain working row shows a state word");
-  must(reachable().some((n) => n.props.fill === "#0A84FF"), "no blue dot for the working session");
+  must(reachable().some((n) => n.props.fill === "#4DA3FF"), "no blue dot for the working session");
   // The panel head counts each state in words: one needs you, one working, two idle; one ended while Ended is on.
   for (const t of ["1 need you", "2 working", "2 idle", "2 ended"]) {
     must(withText((x) => x === t).length === 1, "no head count " + JSON.stringify(t));
@@ -261,6 +261,21 @@ check("a waiting session shows in the top block and in its workspace, in the sam
   const why = withText((t) => t === "asked · permission");
   must(why.length === 2 && why.every((n) => n.props.color === ORANGE && n.props.font === 11), "no orange \"asked · permission\" on both rows");
   must(reachable().some((n) => n.props.borderColor === "#FF9F0A73"), "no orange border on the waiting card");
+});
+// The copy in the NEEDS YOU block is a card: a third line says how long it waited and the owner's step, so the
+// wait is seen without the details; the row in its workspace stays two lines.
+check("a NEEDS YOU card shows the wait and the step; from 10 minutes it says no auto-approve", () => {
+  const line = () => withText((t) => t.startsWith("waiting "));
+  must(line().length === 1 && line()[0].props.text === "waiting 5m · allow or deny in its tab", "no card line: " + line().map((n) => n.props.text).join(" | "));
+  must(line()[0].props.color === META && line()[0].props.help === "waiting 5m · allow or deny in its tab", "the card line is not quiet or has no full text on hover");
+  must(!textOf().includes("no auto-approve"), "the cue shows before 10 minutes");
+  ctx.__setData("clock", JSON.stringify({ epoch: EPOCH + 300 }));
+  must(line().length === 1 && line()[0].props.text === "waiting 10m · no auto-approve · allow or deny in its tab" && line()[0].props.color === ORANGE, "no orange cue at 10 minutes");
+  ctx.__setData("clock", JSON.stringify({ epoch: EPOCH }));
+  // The NEEDS YOU section of the view by state shows the same card.
+  tap(withText((t) => t === "By state")[0]);
+  must(line().length === 1, "no card line in the NEEDS YOU section by state");
+  tap(withText((t) => t === "Sessions")[0]);
 });
 check("the title splits into the name and a dim rest", () => {
   const name = withText((t) => t === "[lead-1]")[0];
@@ -853,10 +868,10 @@ check("with no session at all the list says \"No sessions yet\"", () => {
 const N = (n) => "BBBBBBBB-0000-0000-0000-00000000000" + n;
 const newDescription = ["new",
   "h-loop: sonnet · loop 6 · overlap 2 · silent 1 · err 3",
-  "h-over: sonnet · overlap 2 · silent 1 · err 3",
+  "h-over: sonnet · overlap 2 · with app.py ↔ api-3f; db.py ↔ web-2b · silent 1 · err 3",
   "h-silent: sonnet · silent 1 · err 3",
   "h-err: sonnet · err 3",
-  "h-bad: sonnet · err 0 · loop x · overlap 10000 · silent -1 · err 3.5 · loop 05",
+  "h-bad: sonnet · err 0 · loop x · overlap 10000 · silent -1 · err 3.5 · loop 05 · with app.py · with  ↔ x",
   // Its turn ended and a subagent runs: cmux reports it as needs_input, with the plain wait reason "input".
   "h-agents: sonnet · waits input · sub 1/2: Explore repo",
   // A permission ask counts, whatever its subagents do.
@@ -886,6 +901,8 @@ check("health marks: one per row, loop > overlap > silent, in red, yellow and ye
   must(mark("loop 6").length === 1 && mark("loop 6")[0].props.color === "#FF6B61", "h-loop has no red loop 6 pill");
   must(rowText("h-loop").filter((t) => /^(loop|overlap|silent|err) \d/.test(t)).length === 1, "h-loop shows more than one health mark: " + rowText("h-loop").join(" | "));
   must(mark("overlap 2").length === 1 && mark("overlap 2")[0].props.color === YELLOW && rowText("h-over").includes("overlap 2"), "h-over has no yellow overlap 2 pill, or another row has one");
+  // The hover of the overlap pill names each file with the other session that edits it.
+  must(mark("overlap 2")[0].props.help === "app.py ↔ api-3f, db.py ↔ web-2b", "the overlap pill hover is " + JSON.stringify(mark("overlap 2")[0].props.help));
   must(mark("silent 1").length === 1 && mark("silent 1")[0].props.color === YELLOW && rowText("h-silent").includes("silent 1"), "h-silent has no yellow silent 1 pill, or another row has one");
   // The error count is a total of the whole session: every long session has one, so it is not a mark on the row.
   must(mark("err 3").length === 0, "a row shows the err total as a pill");
@@ -895,6 +912,8 @@ check("health fields with a bad value are left out, and none is taken for the mo
   // Both rows use sonnet, the usual model of their group, so the band names it once and the rows leave it out.
   must(withText((t) => t === "sonnet").length >= 1 && !rowText("h-bad").includes("sonnet"), "a health field took the place of the model");
   must(withText((t) => /^(loop|overlap|silent|err)$/.test(t)).length === 0, "a health field shows in the model column");
+  // A "with" field without a "file ↔ session" pair adds nothing, and no "with" field is ever a model.
+  must(withText((t) => t.startsWith("with ") || t.includes("↔")).length === 0, "a \"with\" field shows on a row");
 });
 check("a session on its agents is not in NEEDS YOU and shows \"agents running\"; a permission ask still counts", () => {
   must(withText((t) => t === "[h-agents]").length === 1, "h-agents shows in the NEEDS YOU block");
@@ -919,9 +938,13 @@ check("the unseen mark clears when the owner focuses the tab, and stays clear af
 });
 check("the detail lines name each health field in full; a bad value adds no line", () => {
   tap(subtree(cardOf("h-bad")).find((n) => n.props.text === "›"));
-  must(!textOf().includes("failed tool") && !textOf().includes("also edited"), "h-bad has a health detail line");
+  must(!textOf().includes("failed tool") && !textOf().includes("also edited") && !textOf().includes("↔"), "h-bad has a health detail line");
   tap(subtree(cardOf("h-loop")).find((n) => n.props.text === "›"));
   for (const l of ["6 failed tool calls in a row", "2 files also edited by another session", "1 subagent silent for 10 min or more", "3 failed tool calls or API errors"]) mustContain(textOf(), l);
+  must(!textOf().includes("↔"), "h-loop names files it has no pairs for");
+  // h-over has the pairs: its amber line names each file with the other session.
+  tap(subtree(cardOf("h-over")).find((n) => n.props.text === "›"));
+  mustContain(textOf(), "2 files also edited by another session: app.py ↔ api-3f, db.py ↔ web-2b");
   // Problems stand first, in amber, one a line, with no label: the eye lands on them before the facts.
   must(withText((t) => t === "6 failed tool calls in a row").length >= 1 && withText((t) => t === "6 failed tool calls in a row").every((n) => n.props.color === "#F5A524" && n.props.font === 11.5), "a problem line is not an 11.5 pt amber line");
   must(withText((t) => t === "errors" || t === "loop" || t === "overlap" || t === "silent").length === 0, "a problem line still has a label");
@@ -974,6 +997,17 @@ check("an ask with no wait reason yet, or a menu on the screen, counts even whil
   must(withText((t) => t === "[k-nowait]").length === 2 && withText((t) => t === "[k-screen]").length === 2, "an ask with a running subagent left NEEDS YOU");
   must(withText((t) => t === "2 need you").length === 1, "the head count does not count both asks");
   must(rowText("k-idle").includes("agents running"), "the idle session with a running subagent does not show \"agents running\": " + rowText("k-idle").join(" | "));
+});
+// Every NEEDS YOU card says why and since when; what the panel does not know yet, it says it does not know.
+check("a NEEDS YOU card with no wait reason or no start time says so", () => {
+  const cards = () => withText((t) => / in its tab$/.test(t)).map((n) => n.props.text);
+  ctx.__setData("workspaces", JSON.stringify(kidsData(false)));
+  must(cards().includes("waiting 5m · reason not read yet · answer in its tab") && cards().includes("waiting 5m · answer in its tab"),
+    "no reason fallback on the ask without a reason, or one on the ask with a reason: " + cards().join(" | "));
+  const timeless = kidsData(false);
+  timeless[0].agents[0] = agent("k-nowait", K(1), "needs_input", "claude", { sinceEpoch: 0, lastActivityAt: 0 });
+  ctx.__setData("workspaces", JSON.stringify(timeless));
+  must(cards().includes("wait time not known · reason not read yet · answer in its tab"), "no time fallback: " + cards().join(" | "));
 });
 check("when the plain reason arrives, the ask becomes a wait on its agents and its turn end is not seen", () => {
   ctx.__setData("workspaces", JSON.stringify(kidsData(true)));
@@ -1066,7 +1100,13 @@ check("a row that waits on a permission prompt has no Approve item", () => {
     description: ["/work/bare", "@home: " + HOME, "b-ask: sonnet · waits permission prompt"].join(" | "),
     tabs: [tab(1, "[b-ask] t", { id: B(1) })], agents: [agent("b-ask", B(1), "needs_input", "claude")], prs: [],
   }]));
-  must(withText((t) => /approve/i.test(t)).length === 0, "an Approve item shows");
+  // The only "approve" text is the cue that the panel approves nothing; past 10 minutes it shows, and still no item.
+  const approveText = () => withText((t) => /approve/i.test(t.replace(/no auto-approve/g, "")));
+  must(approveText().length === 0, "an Approve item shows");
+  ctx.__setData("clock", JSON.stringify({ epoch: EPOCH + 600 }));
+  must(withText((t) => t === "waiting 15m · no auto-approve · allow or deny in its tab").length === 1, "no no-auto-approve cue past 10 minutes");
+  must(approveText().length === 0, "an Approve item shows past 10 minutes");
+  ctx.__setData("clock", JSON.stringify({ epoch: EPOCH }));
 });
 // Send /compact cannot be undone, so it asks first; the Close Tab item says when a session is busy or cannot come back.
 check("Send /compact asks first and Close Tab names a busy or non-resumable session", () => {
