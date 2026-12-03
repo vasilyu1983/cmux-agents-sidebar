@@ -216,6 +216,8 @@ function sessionsOf(w) {
       // "next you push": the last "Next:" line of the last reply. "comp 3": compactions. "ahead 2": commits that
       // no remote holds. "dup": another live session works in the same folder on the same branch.
       else if (f.startsWith("next ")) s.next = f.slice(5);
+      // "cmd make check": the first backtick span of a Next line that names the owner, whole, for a Copy button.
+      else if (f.startsWith("cmd ")) s.cmd = f.slice(4);
       else if (/^comp \d{1,4}$/.test(f)) s.comp = Number(f.slice(5));
       else if (/^ahead \d{1,3}$/.test(f)) s.ahead = Number(f.slice(6));
       else if (f === "dup") s.dup = true;

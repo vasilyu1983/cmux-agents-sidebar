@@ -1218,6 +1218,17 @@ check("the new mark keeps its own width on one line, so a full row cannot squeez
   must(marks.length >= 1 && marks.every((n) => n.props.fixedSize === true && n.props.lineLimit === 1), "a new mark can wrap");
 });
 
+check("a cmd field is kept apart and never shows as the model", () => {
+  ctx.__setData("workspaces", JSON.stringify([{
+    id: "ws-cmd", title: "ignored", directory: "/work/cmd", color: "#336699", selected: false, unread: 0,
+    description: ["/work/cmd", "@home: " + HOME, "n-1: opus · next you run make sample · cmd make sample"].join(" | "),
+    tabs: [tab(1, "[n-1] t", { id: B(1) })], agents: [agent("n-1", B(1), "idle", "claude")], prs: [],
+  }]));
+  must(withText((t) => /cmd make sample/.test(t)).length === 0, "the cmd field shows as text: " + rowText("n-1").join(" | "));
+  must(withText((t) => /opus|Opus/.test(t)).length >= 1, "the model is gone: " + rowText("n-1").join(" | "));
+  ctx.__setData("workspaces", JSON.stringify(workspaces));
+});
+
 check("after state words the next step says next itself, and no bare next label stands before the state", () => {
   ctx.__setData("workspaces", JSON.stringify([{
     id: "ws-bare", title: "ignored", directory: "/work/bare", color: "#336699", selected: false, unread: 0,
