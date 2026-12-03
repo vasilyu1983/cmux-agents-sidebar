@@ -28,6 +28,7 @@ for the owner the longest, or nothing when no session waits.
 """
 import datetime
 import glob
+import hashlib
 import json
 import os
 import re
@@ -131,12 +132,15 @@ TAILS = {}  # path -> (change time, lines) of a Codex session file, read once pe
 # "Inside the session": counts kept per Claude Code session in ~/.cache/cmux-agents/<sid>.inside. No text is kept.
 INSIDE = {}  # session id -> its hive keys of this pass (tl, tn, er, ea, lp, cm, fe, fo)
 EDITS = {}  # session id -> {absolute path of an edited file: time of its last edit}, for the overlap of this pass
-AGY_WRITES = {}  # Antigravity conversation id -> the paths that its write_file and edit_file calls named (transcript tail)
+AGY_WRITES = {}  # Antigravity conversation id -> (the paths that its write_file and edit_file calls named, transcript mtime)
 # Packets: a lead's worker prompts, "## COMMON" and "## Session <n>: <title>" blocks (the format of lane-start.sh).
 # The same path rule as agent-run.sh, which checks it again before a launch.
 PACKET_PATH = re.compile(r"/private/tmp/claude/session-prompts-[A-Za-z0-9._-]+\.md")
 PACKET_SECONDS = 86400  # a packet changed in the last 24 hours gets cards
-PACKET_LEADS = {}  # packet path -> the name of the live session that wrote it, for "from <name>"
+PACKET_LEADS = {}  # packet path -> (the name of the live session that wrote it, the time of that write), for "from <name>"
+# A Write or Edit is timed when the model asked for it; the file changes a moment later (or after a permission prompt).
+# A file changed more than this after the call reads "from unknown": the lead may not have written that text.
+LEAD_SLACK_SECONDS = 60
 LAUNCHES_FILE = os.path.expanduser("~/.cache/cmux-agents/launches")
 FOLDERS = {}  # session id -> its start folder, for the setup inventory of its workspace
 CODEX_INSIDE = {}  # tab id -> the tool counts of its Codex session (codex_tools), for the Inside view
@@ -1760,18 +1764,49 @@ def general_marks():
 
 
 def packet_leads(names, agy_live):
-    """{packet path: session name} for the READY TO LAUNCH cards: the live Claude Code session whose Write, Edit or
-    NotebookEdit calls named the packet (the newest edit wins), else an Antigravity session whose write_file or
-    edit_file call named it. A packet written by a script or a shell command has no lead ("from unknown")."""
-    leads, newest = {}, {}
+    """{packet path: (session name, write time)} for the READY TO LAUNCH cards: the live Claude Code session whose
+    Write, Edit or NotebookEdit calls named the packet (the newest edit wins), else an Antigravity session whose
+    write_file or edit_file call named it (timed by its transcript's mtime: its calls carry no time). A packet written
+    by a script or a shell command has no lead ("from unknown")."""
+    leads = {}
     for name, *_rest, sid in names.values():
         for path, at in EDITS.get(sid, {}).items():
-            if PACKET_PATH.fullmatch(path) and at > newest.get(path, -1):
-                leads[path], newest[path] = name, at
+            if PACKET_PATH.fullmatch(path) and at > leads.get(path, ("", -1))[1]:
+                leads[path] = (name, at)
     for _key, cid, name, *_rest in agy_live:
-        for path in AGY_WRITES.get(cid, ()):
-            leads.setdefault(path, name)
-    return {path: name for path, name in leads.items() if re.fullmatch(r"[A-Za-z0-9._-]{1,24}", str(name))}
+        wrote, at = AGY_WRITES.get(cid, ((), 0))
+        for path in wrote:
+            leads.setdefault(path, (name, at))
+    return {path: lead for path, lead in leads.items() if re.fullmatch(r"[A-Za-z0-9._-]{1,24}", str(lead[0]))}
+
+
+def leads_refresh(names, agy_live):
+    """Adds this pass's leads to PACKET_LEADS and drops the packets that no longer exist."""
+    PACKET_LEADS.update(packet_leads(names, agy_live))
+    for path in [path for path in PACKET_LEADS if not os.path.lexists(path)]:
+        del PACKET_LEADS[path]
+
+
+def packet_hash(data, number):
+    """The first 16 hex digits of the SHA-256 of the prompt that agent-run.sh builds from a packet's bytes and block
+    <number>: the COMMON block, a blank line, then the block, each the lines under its "## " heading up to the next
+    one (awk in agent-run.sh), less the trailing newlines that "$(...)" drops. The panel passes it with Launch, and
+    agent-run.sh refuses when the file no longer gives the same prompt."""
+    lines = data.split(b"\n")
+    if lines and lines[-1] == b"":
+        lines.pop()
+
+    def block(heading):
+        out, on = [], False
+        for line in lines:
+            if line.startswith(b"## "):
+                on = line.startswith(heading)
+            elif on:
+                out.append(line)
+        return b"\n".join(out).rstrip(b"\n")
+
+    prompt = block(b"## COMMON") + b"\n\n" + block(f"## Session {number}:".encode())
+    return hashlib.sha256(prompt).hexdigest()[:16]
 
 
 def launches_read(now):
@@ -1796,10 +1831,10 @@ def launches_read(now):
 
 
 def packets_part(now=None):
-    """"@packets: <path>=<n>=<lead>=<tab>=<title>;..." for the READY TO LAUNCH block of the panel: one item per
+    """"@packets: <path>=<n>=<lead>=<tab>=<hash>=<title>;..." for the READY TO LAUNCH block of the panel: one item per
     "## Session <n>: <title>" block of each packet changed in the last 24 hours, a regular file of yours (not a link).
-    Only the path, the number, the lead's name, the tab of its launch and a cleaned title leave the file; never the
-    prompt text. At most 6 packets and 24 items, so the description stays short."""
+    Only the path, the number, the lead's name, the tab of its launch, the prompt's hash (packet_hash) and a cleaned
+    title leave the file; never the prompt text. The lead's name only when the file did not change after its write. At most 6 packets and 24 items, so the description stays short."""
     now = now or time.time()
     # /tmp is shared: a packet counts only in a folder of yours that no one else can write.
     try:
@@ -1816,8 +1851,9 @@ def packets_part(now=None):
             if (not PACKET_PATH.fullmatch(path) or not stat.S_ISREG(info.st_mode) or info.st_uid != os.getuid()
                     or now - info.st_mtime > PACKET_SECONDS or info.st_size > 1_000_000):
                 continue
-            with open(path, encoding="utf-8", errors="replace") as fh:
-                text = fh.read()
+            with open(path, "rb") as fh:
+                data = fh.read()
+            text = data.decode("utf-8", "replace")
         except OSError as err:
             print(f"label-tabs: packet {path} not read: {err}", file=sys.stderr)
             continue
@@ -1825,7 +1861,9 @@ def packets_part(now=None):
             # A title keeps letters, digits and plain marks: no " | ", ";", "=" or "·" that would split the description.
             title = " ".join(re.sub(r"[^A-Za-z0-9 .,:()/'-]", " ", match.group(2)).split())[:48]
             number = match.group(1)  # as written: agent-run.sh looks for "## Session <n>:" with these digits
-            found.append(f"{path}={number}={PACKET_LEADS.get(path, '')}={launched.get((path, number), '')}={title}")
+            name, at = PACKET_LEADS.get(path, ("", 0))
+            lead = name if info.st_mtime <= at + LEAD_SLACK_SECONDS else ""
+            found.append(f"{path}={number}={lead}={launched.get((path, number), '')}={packet_hash(data, number)}={title}")
     return "@packets: " + ";".join(found[:24]) if found else ""
 
 
@@ -2284,7 +2322,7 @@ def agy_marks(agy_pids, by_id, states, claude_keys, root=None):
     for key, cid in sorted(bound.items()):
         info = summaries.get(cid, {})
         tr = agy_transcript(cid, root)
-        AGY_WRITES[cid] = tr["wrote"]
+        AGY_WRITES[cid] = (tr["wrote"], tr["last_at"])
         folder = info.get("folder") or ""
         title = info.get("title") or ""
         name = agy_slug(folder, cid)
@@ -2624,7 +2662,7 @@ def main():
     for key, (_name, sid, title, folder, home, last, brief) in ended.items():
         if by_id[key][2]:
             models.setdefault(by_id[key][2], []).append(ended_part(key, sid, title, folder, home, last, brief))
-    PACKET_LEADS.update(packet_leads(names, agy_live))
+    leads_refresh(names, agy_live)
     cache_save()
     models = {space: [part if isinstance(part, str) else part[0] + " · ".join(part[1]) for part in parts]
               for space, parts in models.items()}

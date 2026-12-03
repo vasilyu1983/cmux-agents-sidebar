@@ -505,9 +505,9 @@ const unseenTabs = computed(() => {
   return Object.keys(unseenSet).sort().join(",");
 });
 
-// READY TO LAUNCH: the worker blocks of a lead's packet, "@packets: <path>=<n>=<lead>=<tab>=<title>;..." from
-// label-tabs.py (the path, the block number, the lead's name, the tab of its launch and a short title; never the
-// prompt text). The path and the number reach a shell, so they are checked here again with the rule of agent-run.sh,
+// READY TO LAUNCH: the worker blocks of a lead's packet, "@packets: <path>=<n>=<lead>=<tab>=<hash>=<title>;..." from
+// label-tabs.py (the path, the block number, the lead's name, the tab of its launch, the prompt's hash and a short
+// title; never the prompt text). Launch passes the hash, so agent-run.sh refuses a file changed since then. The path and the number reach a shell, so they are checked here again with the rule of agent-run.sh,
 // which checks them once more and builds the prompt itself.
 const PACKET_PATH = /^\/private\/tmp\/claude\/session-prompts-[A-Za-z0-9._-]+\.md$/;
 const PACKET_TOOLS = ["claude", "codex", "agy"];
@@ -519,10 +519,10 @@ const packets = computed(() => {
   for (const w of data.workspaces() ?? []) {
     const part = descOf(w).split(" | ").find((p) => p.startsWith("@packets: "));
     for (const item of part ? part.slice(10).split(";").slice(0, 24) : []) {
-      const [path, n, lead, tab, title, ...more] = item.split("=");
+      const [path, n, lead, tab, hash, title, ...more] = item.split("=");
       if (more.length || !PACKET_PATH.test(path ?? "") || !/^\d{1,3}$/.test(n ?? "") || !/^[A-Za-z0-9._-]{0,24}$/.test(lead ?? "")
-        || !/^(?:[0-9A-F-]{36})?$/.test(tab ?? "") || !/^[A-Za-z0-9 .,:()\/'-]{0,48}$/.test(title ?? "")) continue;
-      found[path + "#" + n] = { path, n, lead, tab, title, name: path.slice(36, -3) };
+        || !/^(?:[0-9A-F-]{36})?$/.test(tab ?? "") || !/^[0-9a-f]{16}$/.test(hash ?? "") || !/^[A-Za-z0-9 .,:()\/'-]{0,48}$/.test(title ?? "")) continue;
+      found[path + "#" + n] = { path, n, lead, tab, hash, title, name: path.slice(36, -3) };
     }
   }
   return Object.values(found);
@@ -536,7 +536,7 @@ const readyCards = () => {
   const sig = tools.map((x) => x.tool + "." + x.acct + "/" + x.profiles.join("/")).join(",");
   return packets().map((p) => {
     const launched = Boolean(p.tab || launchedNow()[p.path + "#" + p.n]);
-    return { ...p, kind: "packet", launched, tools, key: "k:" + p.path + "#" + p.n + (launched ? ":l:" : "::") + sig };
+    return { ...p, kind: "packet", launched, tools, key: "k:" + p.path + "#" + p.n + ":" + p.hash + (launched ? ":l:" : "::") + sig };
   });
 };
 
@@ -1349,14 +1349,14 @@ const leadWs = (lead) => (lead ? (data.workspaces() ?? []).find((w) => (w.tabs ?
 // Launch of a packet card: a tab in the lead's workspace (else the selected one) that runs only
 // "agent-run.sh <tool> --packet <path> <n>", with the account and profile of the chosen item as in launch().
 function launchPacket(pk, item, profile) {
-  if (!PACKET_PATH.test(pk.path) || !/^\d{1,3}$/.test(pk.n) || !PACKET_TOOLS.includes(item.tool)) return;
+  if (!PACKET_PATH.test(pk.path) || !/^\d{1,3}$/.test(pk.n) || !/^[0-9a-f]{16}$/.test(pk.hash) || !PACKET_TOOLS.includes(item.tool)) return;
   const who = item.tool === "agy" ? "" : item.acct || accountMarks().primary;
   if (!/^[a-z0-9-]{0,16}$/.test(who)) return;
   if (profile !== undefined && !(LAUNCH.includes(item.tool) && PROFILE.test(profile) && (item.profiles ?? []).includes(profile))) return;
   const wsId = leadWs(pk.lead) || data.selectedId();
   if (!wsId) return;
   const run = (profile ? "AGENT_PROFILE=" + profile + " " : "") + (who ? "AGENT_ACCOUNT=" + who + " " : "")
-    + '"$HOME/.config/cmux/scripts/agent-run.sh" ' + item.tool + " --packet " + pk.path + " " + pk.n;
+    + '"$HOME/.config/cmux/scripts/agent-run.sh" ' + item.tool + " --packet " + pk.path + " " + pk.n + " " + pk.hash;
   const dir = wsDir(wsId);
   cmux("surface.create", { workspace_id: wsId, focus: true, ...(dir ? { working_directory: dir } : {}), initial_command: '"$SHELL" -lic \'' + run + '; ' + STAY_SHELL + '\'' });
   setLaunchedNow({ ...launchedNow(), [pk.path + "#" + pk.n]: true });
@@ -1367,6 +1367,13 @@ function launchPacket(pk, item, profile) {
 // one checked command word (EXTRA_CMD), with no account and no argument. The login shell runs it
 // (your PATH), and a shell stays in the tab when the tool ends. "initial_command" checked with `cmux rpc`, 2026-11-15.
 // A profile adds AGENT_PROFILE=<name> (checked by PROFILE, and only for a LAUNCH tool that lists it).
+// Open Packet: a tab that shows the packet in less, read-only (LESSSECURE turns off its editor and shell commands),
+// in the same workspace as Launch. The checked path is the only variable text.
+function openPacket(pk) {
+  const wsId = leadWs(pk.lead) || data.selectedId();
+  if (!PACKET_PATH.test(pk.path) || !wsId) return;
+  cmux("surface.create", { workspace_id: wsId, focus: true, initial_command: '"$SHELL" -lic \'LESSSECURE=1 less -- ' + pk.path + '; ' + STAY_SHELL + '\'' });
+}
 function launch(wsId, item, profile) {
   const who = item.acct || accountMarks().primary;
   const extra = item.cmd !== undefined;
@@ -1977,7 +1984,9 @@ const needText = (r, epoch) => {
 // on a click; its right-click menu can launch the block again.
 function packetRow(entry) {
   const first = entry();
-  const menu = startMenus(first.tools, (x, p) => launchPacket(entry(), x, p), "");
+  // Open Packet first, so the owner can read the prompt before a click launches it.
+  const starts = startMenus(first.tools, (x, p) => launchPacket(entry(), x, p), "");
+  const menu = [Button("Open Packet", () => openPacket(entry())), ...(starts.length ? [Divider(), ...starts] : [])];
   // The watcher gives the tab id in capitals; focus takes the surface id of that tab, as jump() does.
   const goTab = () => {
     for (const w of data.workspaces() ?? []) {
@@ -1988,17 +1997,19 @@ function packetRow(entry) {
   return HStack({ spacing: 6 }, [
     VStack({ spacing: 3 }, [
       Text(() => "Session " + entry().n + (entry().title ? " · " + entry().title : "")).font(12).monospaced().weight("semibold").lineLimit(1).truncation("tail"),
-      Text(() => "from " + (entry().lead || "unknown") + " · " + entry().name + (entry().launched ? " · launched" : "")).font(11).monospaced().color(META).lineLimit(1).truncation("tail"),
+      // "from unknown" in orange: no tracked session wrote this text, so read it first.
+      Text(() => "from " + (entry().lead || "unknown") + " · " + entry().name + (entry().launched ? " · launched" : "")).font(11).monospaced()
+        .color(() => (entry().lead ? META : ORANGE)).lineLimit(1).truncation("tail"),
     ]),
     Spacer(),
-    ...(first.launched || !menu.length ? [] : [Menu("Launch", menu)]),
+    ...(first.launched ? [] : [Menu("Launch", menu)]),
   ])
     .paddingLeading(9).paddingTrailing(8).paddingVertical(5)
     .background("#FFFFFF0A").cornerRadius(10).hoverBackground("#FFFFFF0D")
     .frame({ maxWidth: "infinity" })
     .onTap(goTab)
     // The right-click menu has the same items, as every other start action of the panel.
-    .contextMenu(!menu.length ? [] : [Menu(first.launched ? "Launch Again" : "Launch", menu)]);
+    .contextMenu([Menu(first.launched ? "Launch Again" : "Launch", menu)]);
 }
 
 function agentRow(entry) {

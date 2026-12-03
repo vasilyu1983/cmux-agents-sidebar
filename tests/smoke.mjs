@@ -1496,12 +1496,14 @@ check("a packet gives READY TO LAUNCH cards whose Launch runs only agent-run.sh 
   const P = "/private/tmp/claude/session-prompts-demo.md";
   const Q = (n) => "FFFFFFFF-0000-0000-0000-00000000000" + n;
   const cmd = (run) => "\"$SHELL\" -lic '" + run + "; exec env ${ZDOTDIR:+\"CMUX_ZSH_ZDOTDIR=$ZDOTDIR\"} ${CMUX_SHELL_INTEGRATION_DIR:+\"ZDOTDIR=$CMUX_SHELL_INTEGRATION_DIR\"} \"$SHELL\" -l'";
-  const bad = ["/tmp/session-prompts-demo.md=1===Bad path", "/private/tmp/claude/session-prompts-a b.md=1===Bad space",
-    "/private/tmp/claude/session-prompts-'q.md=1===Bad quote", P + "=x===Bad number", P + "=1===Bad $(id)", P + "=1=a b==Bad lead"];
+  const H = "0123456789abcdef";
+  const bad = ["/tmp/session-prompts-demo.md=1===" + H + "=Bad path", "/private/tmp/claude/session-prompts-a b.md=1===" + H + "=Bad space",
+    "/private/tmp/claude/session-prompts-'q.md=1===" + H + "=Bad quote", P + "=x===" + H + "=Bad number", P + "=1===" + H + "=Bad $(id)",
+    P + "=1=a b==" + H + "=Bad lead", P + "=1===0123=Bad hash", P + "=1===" + H + "x=Bad hash 2"];
   ctx.__setData("workspaces", JSON.stringify([{
     id: "ws-pk", title: "pk", directory: "/work/pk", color: "#336699", selected: false, unread: 0,
     description: ["/work/pk", "@home: " + HOME, "@primary: main", "@limits: claude,,,,0;claude,,,,0,work;codex,,,,0;grok,,,,0;agy,,,,0",
-      "@packets: " + [P + "=3=lead-1==Launch workers", P + "=4===Report back", P + "=5==" + Q(8) + "=Done one", ...bad].join(";"), "lead-1: sonnet"].join(" | "),
+      "@packets: " + [P + "=3=lead-1==" + H + "=Launch workers", P + "=4===" + H + "=Report back", P + "=5==" + Q(8) + "=" + H + "=Done one", ...bad].join(";"), "lead-1: sonnet"].join(" | "),
     tabs: [tab(1, "[lead-1] t", { id: Q(7) }), tab(2, "worker", { id: Q(8).toLowerCase() })], agents: [agent("lead-1", Q(7), "idle", "claude")], prs: [],
   }, {
     id: "ws-sel", title: "sel", directory: "/work/sel", description: "/work/sel", color: "#34C759", selected: true, unread: 0, tabs: [], agents: [], prs: [],
@@ -1511,6 +1513,16 @@ check("a packet gives READY TO LAUNCH cards whose Launch runs only agent-run.sh 
   must(texts.includes("READY TO LAUNCH"), "no READY TO LAUNCH block: " + texts.join(" | "));
   for (const t of ["Session 3 · Launch workers", "from lead-1 · demo", "Session 4 · Report back", "from unknown · demo", "from unknown · demo · launched"]) mustContain(texts.join("\n"), t);
   must(!texts.some((t) => /Bad /.test(t)), "an item that fails a check made a card: " + texts.filter((t) => /Bad /.test(t)).join(" | "));
+  // No tracked session wrote Session 4: its "from unknown" line is orange; a lead's line stays quiet.
+  must(withText((t) => t === "from unknown · demo")[0].props.color === ORANGE && withText((t) => t === "from lead-1 · demo")[0].props.color === META,
+    "from unknown is not orange, or the lead's line is");
+  // Open Packet shows the file read-only in a new tab, before any launch.
+  must(withText((t) => t === "Open Packet").length === 3, "Open Packet items: " + withText((t) => t === "Open Packet").length);
+  let before0 = cmuxCalls().length;
+  tap(withText((t) => t === "Open Packet")[0]);
+  const opened = cmuxCalls().slice(before0);
+  must(opened.length === 1 && opened[0].method === "surface.create" && opened[0].params.workspace_id === "ws-pk"
+    && opened[0].params.initial_command === cmd("LESSSECURE=1 less -- " + P), "Open Packet: " + JSON.stringify(opened));
   // The Launch menu offers the start menu's accounts, for Claude, Codex and Antigravity only: a pull-down and the same
   // items on a right-click. The launched card has them under "Launch Again" on a right-click only.
   const menus = () => [withText((t) => t === "Launch").length, withText((t) => t === "Launch Again").length].join(",");
@@ -1520,7 +1532,7 @@ check("a packet gives READY TO LAUNCH cards whose Launch runs only agent-run.sh 
   tap(withText((t) => t === "Codex")[0]);
   let calls = cmuxCalls().slice(before);
   must(calls.length === 1 && calls[0].method === "surface.create" && calls[0].params.workspace_id === "ws-pk"
-    && calls[0].params.initial_command === cmd('AGENT_ACCOUNT=main "$HOME/.config/cmux/scripts/agent-run.sh" codex --packet ' + P + " 3"),
+    && calls[0].params.initial_command === cmd('AGENT_ACCOUNT=main "$HOME/.config/cmux/scripts/agent-run.sh" codex --packet ' + P + " 3 " + H),
     "Codex launch (in the lead's workspace): " + JSON.stringify(calls));
   must(withText((t) => t === "from lead-1 · demo · launched").length === 1 && menus() === "2,2",
     "the card is not marked launched at once: " + withText(() => true).map((n) => n.props.text).join(" | "));
@@ -1529,7 +1541,7 @@ check("a packet gives READY TO LAUNCH cards whose Launch runs only agent-run.sh 
   tap(subtree(tapTarget(withText((t) => t === "Session 4 · Report back")[0])).find((n) => n.props.text === "Antigravity"));
   calls = cmuxCalls().slice(before);
   must(calls.length === 1 && calls[0].params.workspace_id === "ws-sel"
-    && calls[0].params.initial_command === cmd('"$HOME/.config/cmux/scripts/agent-run.sh" agy --packet ' + P + " 4"),
+    && calls[0].params.initial_command === cmd('"$HOME/.config/cmux/scripts/agent-run.sh" agy --packet ' + P + " 4 " + H),
     "Antigravity launch (no account, selected workspace for an unknown lead): " + JSON.stringify(calls));
   before = cmuxCalls().length;
   tap(tapTarget(withText((t) => t === "Session 5 · Done one")[0]));

@@ -3,7 +3,7 @@
 # Starts a coding-agent tool with the account that belongs to the current folder.
 #   agent-run.sh <tool> [arguments for the tool...]
 #   agent-run.sh --which <tool>    prints the account name, or "default" for the tool's normal folder
-#   agent-run.sh <claude|codex|agy> --packet <file> <n>    starts a worker from block <n> of a lead's packet file
+#   agent-run.sh <claude|codex|agy> --packet <file> <n> <hash>    starts a worker from block <n> of a lead's packet file
 # Accounts and rules come from ~/.config/cmux/agents-accounts (see examples/agents-accounts.example).
 # Without that file the tool starts exactly as before. AGENT_ACCOUNT=<name> overrides the rules for one start.
 # AGENT_PROFILE=<name> adds the arguments of that profile line of ~/.config/cmux/agents-profiles (see
@@ -28,14 +28,15 @@ case "$tool" in
   *) die "no account support for this tool (supported: claude, codex, opencode, grok)" ;;
 esac
 
-# A packet start: the panel's Launch button runs "agent-run.sh <tool> --packet <file> <n>". The prompt is the
+# A packet start: the panel's Launch button runs "agent-run.sh <tool> --packet <file> <n> <hash>". The prompt is the
 # COMMON block and block <n> of the lead's packet, built here as lane-start.sh builds it, and it reaches the tool as
-# one argument: no shell reads its text. Any doubt about the file or the number refuses the start.
+# one argument: no shell reads its text. <hash> is the prompt's hash when the panel listed it (label-tabs.py
+# packet_hash), so a file changed since then refuses the start. Any doubt about the file or the number refuses too.
 packet=""
 if [ "${1:-}" = "--packet" ]; then
-  [ "$which_only" = 0 ] && [ $# -eq 3 ] || die "usage: agent-run.sh <claude|codex|agy> --packet <file> <n>"
+  [ "$which_only" = 0 ] && [ $# -eq 4 ] || die "usage: agent-run.sh <claude|codex|agy> --packet <file> <n> <hash>"
   case "$tool" in claude | codex | agy) ;; *) die "--packet starts claude, codex or agy only" ;; esac
-  packet="$2"; block_n="$3"
+  packet="$2"; block_n="$3"; want="$4"
   [[ "$packet" =~ ^/private/tmp/claude/session-prompts-[A-Za-z0-9._-]+\.md$ ]] || die "the packet must be /private/tmp/claude/session-prompts-<name>.md"
   # /tmp is shared: only a folder of yours that no one else can write keeps another user from swapping the file.
   folder_mode="$(ls -ld /private/tmp/claude 2>/dev/null)"
@@ -45,15 +46,21 @@ if [ "${1:-}" = "--packet" ]; then
   ! [ -L "$packet" ] && [ -f "$packet" ] || die "the packet is not a regular file"
   [ -O "$packet" ] || die "the packet is not yours"
   [[ "$block_n" =~ ^[0-9]{1,3}$ ]] || die "the block number must be digits"
+  [[ "$want" =~ ^[0-9a-f]{16}$ ]] || die "the hash must be 16 hex digits"
   # block <heading pattern>: the text under that "## " heading, up to the next "## " heading (as in lane-start.sh).
   block() { awk -v p="$1" '/^## / { on = ($0 ~ p) ; next } on' "$packet"; }
   session="$(block "^## Session $block_n:")"
   [ -n "$session" ] || die "no block '## Session $block_n:' in the packet"
+  # Two blocks with one number would launch as one prompt; the panel shows one card for them.
+  [ "$(awk -v p="^## Session $block_n:" '$0 ~ p { c++ } END { print c + 0 }' "$packet")" = 1 ] ||
+    die "the packet has more than one '## Session $block_n:' block"
   prompt="$(block '^## COMMON')
 
 $session"
   # A prompt that starts with "-" would read as an option of the tool.
   case "$prompt" in -*) die "the prompt starts with '-'; put a line of text first under '## COMMON'" ;; esac
+  got="$(printf '%s' "$prompt" | shasum -a 256)" || die "shasum failed; the prompt is not checked"
+  [ "${got:0:16}" = "$want" ] || die "the packet changed since the panel listed it; open it again before you launch"
   if [ "$tool" = agy ]; then set -- -i "$prompt"; else set -- "$prompt"; fi
 fi
 

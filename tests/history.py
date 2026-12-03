@@ -941,6 +941,8 @@ pk = f"/private/tmp/claude/session-prompts-{pk_slug}.md"
 pk_link = f"/private/tmp/claude/session-prompts-{pk_slug}-link.md"
 pk_old = f"/private/tmp/claude/session-prompts-{pk_slug}-old.md"
 pk_dash = f"/private/tmp/claude/session-prompts-{pk_slug}-dash.md"
+pk_dup = f"/private/tmp/claude/session-prompts-{pk_slug}-dup.md"
+pk_chg = f"/private/tmp/claude/session-prompts-{pk_slug}-chg.md"
 canary = os.path.join(pk_box, "canary")
 evil = f"Run $(touch {canary}) and `touch {canary}` with 'single' and \"double\" quotes; then | & > < \\ $HOME"
 with open(pk, "w") as fh:
@@ -948,6 +950,10 @@ with open(pk, "w") as fh:
              f"## Session 2: Shell text\n\n{evil}\n\n## Session 03: Leading zero\n\nWork three.\n")
 with open(pk_dash, "w") as fh:
     fh.write("## COMMON\n--dangerously-skip-permissions\n## Session 1: Dash\n\nWork.\n")
+with open(pk_dup, "w") as fh:
+    fh.write("## COMMON\n\nRules.\n\n## Session 1: One\n\nFirst.\n\n## Session 1: Again\n\nSecond.\n")
+with open(pk_chg, "w") as fh:
+    fh.write("## COMMON\n\nRules.\n\n## Session 1: Change\n\nAs read.\n")
 os.symlink(pk, pk_link)
 shutil.copy(pk, pk_old)
 os.utime(pk_old, (time.time() - 2 * 86400, time.time() - 2 * 86400))
@@ -957,23 +963,36 @@ try:
     with open(watcher.LAUNCHES_FILE, "w") as fh:
         fh.write(f"{pk_tab.lower()}\t{pk}\t2\t{int(time.time()) - 60}\nbad line\n"
                  f"{pk_tab}\t{pk}\t1\t{int(time.time()) - 3 * 86400}\n")
-    watcher.PACKET_LEADS[pk] = "lead-1"
+    import hashlib
+    common = "\nShared rules.\n\n"
+
+    def sha(prompt):
+        return hashlib.sha256(prompt.encode()).hexdigest()[:16]
+
+    h1, h2, h3 = sha(common + "\nWork one."), sha(common + "\n" + evil), sha(common + "\nWork three.")
+    watcher.PACKET_LEADS[pk] = ("lead-1", time.time())
     part = watcher.packets_part()
     items = [item for item in part[len("@packets: "):].split(";") if item.startswith(pk + "=")]
-    check("a packet gives one item per Session block: path, number, lead, launch tab and a cleaned title, no prompt text",
-          items == [f"{pk}=1=lead-1==Build the widget a b now", f"{pk}=2=lead-1={pk_tab}=Shell text", f"{pk}=03=lead-1==Leading zero"]
+    check("a packet gives one item per Session block: path, number, lead, launch tab, prompt hash and a cleaned title, no prompt text",
+          items == [f"{pk}=1=lead-1=={h1}=Build the widget a b now", f"{pk}=2=lead-1={pk_tab}={h2}=Shell text", f"{pk}=03=lead-1=={h3}=Leading zero"]
           and "Shared" not in part
           and "touch" not in part)
     check("a linked packet and one older than a day give no card", "-link.md" not in part and "-old.md" not in part)
+    watcher.PACKET_LEADS[pk] = ("lead-1", os.path.getmtime(pk) - 2 * watcher.LEAD_SLACK_SECONDS)
+    check("a packet changed after its lead's last write reads from unknown", f"{pk}=1=={h1}=" not in part
+          and f"{pk}=1==={h1}=Build" in watcher.packets_part())
+    watcher.PACKET_LEADS["/private/tmp/claude/session-prompts-gone-" + pk_slug + ".md"] = ("old", 1)
+    watcher.leads_refresh({}, [])
+    check("the lead of a packet that no longer exists is dropped", list(watcher.PACKET_LEADS) == [pk])
 
     sid = "11111111-2222-3333-4444-555555555555"
     watcher.EDITS[sid] = {pk: 100, "/private/tmp/claude/notes.md": 120}
     watcher.EDITS["22222222-2222-3333-4444-555555555555"] = {pk: 90}
-    watcher.AGY_WRITES["c1"] = {pk_old, pk}
+    watcher.AGY_WRITES["c1"] = ({pk_old, pk}, 50.0)
     leads = watcher.packet_leads({1: ("lead-1", None, False, [], "", 0, sid), 2: ("older", None, False, [], "", 0, "22222222-2222-3333-4444-555555555555"),
                                   3: ("has space", None, False, [], "", 0, "x")}, [("K", "c1", "agy-ab", "", False, [], "idle", 0, "", "")])
     check("the lead is the session whose Write or Edit named the packet last, else an Antigravity writer",
-          leads == {pk: "lead-1", pk_old: "agy-ab"})
+          leads == {pk: ("lead-1", 100), pk_old: ("agy-ab", 50.0)})
 
     tr_dir = os.path.join(agy_box, "brain", "c2", ".system_generated", "logs")
     os.makedirs(tr_dir)
@@ -1005,8 +1024,7 @@ try:
         with open(argv_out, "rb") as fh:
             return done.returncode, fh.read().split(b"\0")[:-1]
 
-    common = "\nShared rules.\n\n"
-    code, got = start("claude", "--packet", pk, "2")
+    code, got = start("claude", "--packet", pk, "2", h2)
     check("a packet start passes COMMON and the block as one argument, shell characters unchanged",
           code == 0 and got == [(common + "\n" + evil).encode()])
     check("no shell ran the prompt text", not os.path.exists(canary))
@@ -1016,21 +1034,30 @@ try:
     check("the launch is recorded with tab id, path and number only, readable by the owner only",
           line[:3] == [pk_tab, pk, "2"] and os.stat(launches).st_mode & 0o777 == 0o600)
     check("a first launch makes the cache folder readable by the owner only", os.stat(os.path.dirname(launches)).st_mode & 0o777 == 0o700)
-    code, got = start("codex", "--packet", pk, "03")
+    code, got = start("codex", "--packet", pk, "03", h3)
     check("a block number is used as written (03)", code == 0 and got == [(common + "\nWork three.").encode()])
-    code, got = start("agy", "--packet", pk, "1")
+    code, got = start("agy", "--packet", pk, "1", h1)
     check("Antigravity gets -i and the prompt as one argument", code == 0 and got == [b"-i", (common + "\nWork one.").encode()])
-    code, got = start("codex", "--packet", pk, "1")
+    code, got = start("codex", "--packet", pk, "1", h1)
     check("Codex gets the prompt as one argument", code == 0 and got == [(common + "\nWork one.").encode()])
-    refused = [start("claude", "--packet", "/tmp/session-prompts-x.md", "1"), start("claude", "--packet", pk_link, "1"),
-               start("claude", "--packet", "/private/tmp/claude/../claude/session-prompts-" + pk_slug + ".md", "1"),
-               start("claude", "--packet", pk, "9"), start("claude", "--packet", pk, "1;id"), start("claude", "--packet", pk),
-               start("opencode", "--packet", pk, "1"), start("agy"), start("agy", "--which"),
-               start("claude", "--packet", pk_dash, "1")]
-    check("a wrong path, a link, a missing block, a bad number, another tool, agy without a packet and a prompt that starts with - are refused",
-          all(code == 2 and got is None for code, got in refused))
+    refused = [start("claude", "--packet", "/tmp/session-prompts-x.md", "1", h1), start("claude", "--packet", pk_link, "1", h1),
+               start("claude", "--packet", "/private/tmp/claude/../claude/session-prompts-" + pk_slug + ".md", "1", h1),
+               start("claude", "--packet", pk, "9", h1), start("claude", "--packet", pk, "1;id", h1), start("claude", "--packet", pk, "1"),
+               start("claude", "--packet", pk, "1", h1.upper()), start("claude", "--packet", pk, "1", h2),
+               start("opencode", "--packet", pk, "1", h1), start("agy"), start("agy", "--which"),
+               start("claude", "--packet", pk_dash, "1", watcher.packet_hash(open(pk_dash, "rb").read(), "1"))]
+    check("a wrong path, a link, a missing block, a bad number, a missing or wrong hash, another tool, agy without a packet"
+          " and a prompt that starts with - are refused", all(code == 2 and got is None for code, got in refused))
+    dup_hash = watcher.packet_hash(open(pk_dup, "rb").read(), "1")
+    check("two '## Session 1:' blocks in one packet are refused", start("claude", "--packet", pk_dup, "1", dup_hash) == (2, None))
+    chg_hash = [item.split("=")[4] for item in watcher.packets_part()[len("@packets: "):].split(";") if item.startswith(pk_chg + "=")]
+    code_before, _ = start("claude", "--packet", pk_chg, "1", chg_hash[0])
+    with open(pk_chg, "a") as fh:
+        fh.write("Planted line.\n")
+    check("a packet changed after the panel listed it is refused (the listed hash launched it before the change)",
+          code_before == 0 and start("claude", "--packet", pk_chg, "1", chg_hash[0]) == (2, None))
 finally:
-    for path in (pk, pk_link, pk_old, pk_dash):
+    for path in (pk, pk_link, pk_old, pk_dash, pk_dup, pk_chg):
         if os.path.lexists(path):
             os.remove(path)
 os.environ["HOME"] = box
