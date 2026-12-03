@@ -43,6 +43,7 @@ All pictures in this file are renders with sample names and sample figures.
 | One band per workspace | Project folder, colour bar, agent count, summed session cost, unread count. A click opens the workspace |
 | One row per session | Status dot, `[name]`, title, time since the last activity; under them the marks, the next step or your request, then model, context share and cost. A click goes to the tab. With an accounts file a pill names the account (`work`) in its colour, and search matches it |
 | `NEEDS YOU` block | Sessions that wait for you, at the top, longest wait first: a dialog (a permission or a question) and a session whose last `Next:` line names you. Each card has one tag: `asked` (a dialog), or `run`, `decide`, `review` or `you` from the `Next:` line. Then the wait (`waiting 5m`); a dialog also says your step, and from 10 min `no auto-approve`. A `run` card has `Copy` only when the watcher gives the exact command (a `cmd` field); its hover shows that command. A cut step is never copied |
+| `READY TO LAUNCH` block | Under `NEEDS YOU`: one card per worker block of a lead's packet (`/private/tmp/claude/session-prompts-<name>.md`, changed in the last 24 hours): `Session 3 · <title>`, then `from <lead> · <name>`. `Open Packet` shows the file read-only; `Launch` offers the tools and accounts of the start menu (Claude, Codex, Antigravity) and starts the worker with its prompt, with no copy and paste. `from unknown` is orange: read the packet first. A launched card says `launched`; a click opens its tab, and its right-click menu can launch it again (see "Launch workers from a packet") |
 | Filter chips | `80%` context nearly full, `PR` has a pull request, `1h+` idle for an hour, `you` the next step is yours, `push` commits that no remote holds. Each chip shows its count and names its filter on hover |
 | Head counts | `1 need you` (dialogs and steps for you, as in `NEEDS YOU`) and `2 working` at the top filter the list to those sessions; a second tap shows all. The `idle` count has no tap (the `1h+` chip covers it) |
 | `✕ Reset` | Shows when the view is not the default. Back to the default view: no chip, no account, all workspaces, no ended rows, no `By state` grouping. The search text stays |
@@ -121,6 +122,7 @@ From top to bottom of the picture. "You do" says what the mark asks of you.
 | Blue dot | The session works now | Nothing |
 | Orange dot, orange row tint | The session asks you something (a permission, a question) | Answer it first |
 | Orange dot, no tint | The session ended its turn and the next step is yours (the `→ you` pill); its card is in `NEEDS YOU` | Do the step, or answer in the tab |
+| Card under `READY TO LAUNCH` | A worker block of a lead's packet, not started yet; `from unknown` (orange) when the watcher did not see which session wrote it, or the file changed after that write | `Open Packet` to read it, then `Launch` and pick the tool and account |
 | Purple dot, purple row tint | The session finished and you did not look at it yet | Open the tab |
 | `[api-3f]` | The short name of the session; other sessions send messages to this name | Use it to name the session |
 | Text after the name | The title of the tab, else the title of the session | — |
@@ -161,6 +163,16 @@ Right-click a workspace header. The menu has these parts, from top to bottom:
 A drawing with sample names. The menu is a system menu: it cannot draw a logo or a text colour. The items are plain names with no colour mark, because a colour per tool is used nowhere else in the panel.
 
 Claude Code, Codex, OpenCode and Grok start through `agent-run.sh`, with the account you pick. Antigravity (`agy`) and the extra tools below have one account and start by their own command.
+
+#### Launch workers from a packet
+
+A lead session writes its worker prompts once, in a packet: `/private/tmp/claude/session-prompts-<name>.md` with a `## COMMON` block and one `## Session <n>: <title>` block per worker (the format that `lane-start.sh` reads). The watcher lists each packet changed in the last 24 hours, and the panel shows one card per block under `READY TO LAUNCH`.
+
+- `Open Packet` opens a tab that shows the file in `less`, read-only (`LESSSECURE=1`: no editor, no shell command from it). `LESS=` drops the options of your login shell, and `-U` shows control characters, so a colour code or a carriage return cannot hide text. The panel keeps the hashes of the packet's blocks at that moment, in memory only: a later `Launch` sends the hash of what you read, so a packet changed after you opened it is refused until you open it again.
+- `Launch` has the tools and accounts of the start menu, for Claude Code, Codex and Antigravity only. The new tab runs `agent-run.sh <tool> --packet <file> <n> <hash>`, in the workspace of the lead (else the selected one). `<hash>` is the hash of the prompt when you opened the packet, else when the watcher listed the card: if the file changed since then, `agent-run.sh` refuses, and the card gets the new hash on the next pass.
+- `agent-run.sh` builds the prompt itself, as `lane-start.sh` does: the COMMON block, a blank line, then block `<n>`. It passes the prompt as one argument: `claude "<prompt>"`, `codex "<prompt>"`, `agy -i "<prompt>"`.
+- `from <lead>` names the live Claude Code session whose Write or Edit call wrote the packet, or the Antigravity session whose `write_file` or `edit_file` call did. A packet written by a script or a shell command reads `from unknown`, and so does one that changed more than 60 seconds after its lead's last write.
+- A launch is recorded in `~/.cache/cmux-agents/launches`, so the card says `launched` and opens its tab on a click.
 
 #### Start profiles
 
@@ -413,6 +425,7 @@ Files that appear later, while the kit runs:
 | `~/.config/cmux/agents-tools` | You | Start-menu tools of your own, one `tool` line each (see "The start menu") |
 | `~/.config/cmux/agents-profiles` | You | Start profiles, one `profile` line each (see "Start profiles") |
 | `~/.cache/cmux-agents/tools-on-path` | `label-tabs.py` | Which tool commands your login shell found; asked at most once in 10 minutes (mode 600) |
+| `~/.cache/cmux-agents/launches` | `agent-run.sh` | One line per packet launch: tab id, packet path, block number, time (mode 600) |
 
 The `statusLine` key that it adds:
 
@@ -493,7 +506,7 @@ You can keep a personal account and a work account of the same tool logged in at
 | Codex | `CODEX_HOME` | Named in `codex --help`. |
 | OpenCode | `XDG_DATA_HOME` | Its login file and sessions are in the data folder. The variable also reaches each command that OpenCode runs. |
 | Grok Build | `GROK_HOME` | xAI documents it as the home for config, auth, sessions, skills, plugins and logs ([settings reference](https://docs.x.ai/build/settings/reference)). The author moved Grok's data folder with `GROK_HOME` in a test and did not test a second Grok login. `agents-account-add.sh grok <name>` links nothing: the new account starts with its own settings, and you log in by hand with the command that the script prints. |
-| Antigravity (`agy`) | none found in its help | One account. The launcher refuses it; start it as before. |
+| Antigravity (`agy`) | none found in its help | One account. The launcher refuses it, except a packet start (`--packet`), which runs `agy` with no folder variable; start it as before. |
 
 The accounts file is `~/.config/cmux/agents-accounts`. Without it, everything works as before. [`examples/agents-accounts.example`](examples/agents-accounts.example) is a start:
 
@@ -514,6 +527,7 @@ Two scripts:
 
 - `scripts/agents-account-add.sh <tool> <name>` makes the folder `~/.<tool>-<name>` and adds the `account` line. With `--dry-run` it only prints. At the end it prints the one login command; you run it and log in yourself.
 - `scripts/agent-run.sh <tool> [arguments]` chooses the account and starts the tool with your arguments unchanged. `agent-run.sh --which <tool>` prints the name. `AGENT_ACCOUNT=<name>` overrides the rules for one start. `AGENT_PROFILE=<name>` adds the arguments of a start profile. An unknown name or a missing folder is an error, and the tool does not start.
+- `scripts/agent-run.sh <claude|codex|agy> --packet <file> <n> <hash>` starts a worker from block `<n>` of a packet (see "Launch workers from a packet"), with the account rules as above; Antigravity has none.
 
 To use the launcher for every start, add one line to `~/.zshrc` (or `~/.bashrc`) yourself:
 
@@ -620,6 +634,8 @@ Without a watcher the strip shows only the limit lines, one per tool.
 - `label-tabs.py` reads the environment of your own agent processes to find three values: `CMUX_SURFACE_ID`, `CODEX_HOME` and `AGENT_PROFILE` (the name of a start profile, `a-z`, `0-9` and `-` only). It keeps nothing else from it.
 - The only message that the kit sends is a local cmux notification for a limit warning.
 - A start item of a workspace menu opens a tab with one fixed command: `agent-run.sh`, a tool from a fixed list of four (`claude`, `codex`, `opencode`, `grok`), an account name and, for a start profile, a profile name (`AGENT_PROFILE`), both only `a-z`, `0-9` and `-`. Antigravity runs the fixed word `agy`; an extra tool runs one checked word (`a-z`, `0-9`, `-`; no path, no argument) that the login shell finds by name. `Add account` opens a tab that asks for a name and passes it to `agents-account-add.sh`, which checks it. No other text reaches the shell. The launcher sets the tool's one folder variable and reads no login data.
+- A `Launch` item of a packet card opens a tab with one fixed command: `agent-run.sh`, a tool from a fixed list of three (`claude`, `codex`, `agy`), `--packet`, the packet path and the block number, with the account and profile names as above. The panel and `agent-run.sh` both check the path against `^/private/tmp/claude/session-prompts-[A-Za-z0-9._-]+\.md$` and the number as digits. `agent-run.sh` also refuses a link, a file that is not yours, a block that the file does not have or has twice, a prompt whose hash differs from the one the card was listed with, a prompt that starts with `-` (it would read as an option), and a `/private/tmp/claude` folder that is not yours or that others can write. It reads the prompt from the file itself and passes it to the tool as one argument, so no shell reads the prompt text. The watcher lists packets only from such a folder too.
+- For the cards, `label-tabs.py` reads the packets: only the path, the block numbers and the block titles (cut to 48 characters, letters, digits and plain marks only) go into the workspace description (`@packets:`), never the prompt text; a 16-digit SHA-256 prefix of the prompt binds the click to the text the card was listed with. For the lead it uses the edited-file paths it already keeps per Claude Code session, and the `write_file` and `edit_file` paths in the tail of an Antigravity transcript. `~/.cache/cmux-agents/launches` holds tab ids, packet paths, block numbers and times only.
 - An `Open Config` item opens a tab with one fixed command: `sh -c` runs `${EDITOR:-vi}` on `$HOME/<folder>/<file>`. The file name comes from the fixed table above; the folder is a path below your home folder of plain characters (`a-z`, `A-Z`, `0-9`, `.`, `_`, `-`; no `..`), from the accounts file or the workspace folder. The watcher and the panel both check every part; no title, PR text or other free text reaches the command. `label-tabs.py` only tests with `os.path.isfile` that each file exists, reads no value, and publishes the folder and file name in the workspace description (`@cfg:` user files, `@proj:` project files).
 - For each workspace folder that is a git clone, `label-tabs.py` asks git for the origin URL (`git config --get remote.origin.url`, once in 10 minutes; the folder comes from cmux `workspace.list` when the description names none) and keeps only its last part, the repository name. When that name differs from the folder name (a lane or worktree folder), it writes `@repo: <name>` into the workspace description, and the panel names the group after the repository. The rest of the URL, such as the host and owner, is not kept.
 - `label-tabs.py` reads your own file `~/.config/cmux/agents-profiles` and writes only the tool and profile names into the workspace description (`@profiles:`). The arguments stay in the file; `agent-run.sh` reads them when a profile starts and passes them to the tool as separate words, with no shell.
@@ -680,6 +696,7 @@ Tab labels stay until you rename the tabs or close them.
 - `Clear filters` clears the search text that filters the list. The search field may still show the typed text; this was not checked on screen.
 - `New Terminal` opens a plain tab. A start item (`New Codex` → `team`) runs `agent-run.sh` with that tool and account in your login shell, which stays open when the tool ends. The start menu needs `agent-run.sh` installed by `install.sh`. Claude Code, Codex, OpenCode and Grok start through the launcher, one item per account. Antigravity keeps one account, so it gets one item that runs its own command (`agy`). An extra tool gets one item that runs its command word. Extra tools' commands and folders come from their docs; one that changes them drops out of the menu until you fix `agents-tools`.
 - Several Grok accounts: the author moved Grok's data folder with `GROK_HOME` in a test. A second Grok login was not tested.
+- `READY TO LAUNCH` was tested in the runtime with invented data, and `agent-run.sh --packet` with stub tools. The `Launch` pull-down on a card was not seen on screen, and no real worker was started from it. `from <lead>` misses a packet written from a script or a shell command. `launches` grows by one short line per launch and is not trimmed. The panel shows the title, not the prompt: a packet that any session of yours wrote can be launched, so read it before you click `Launch`.
 - The state from the screen was tested with sample screens only, not with a live Codex or OpenCode tab. A tool that changes its interface lines breaks it. No documented cmux call for that was found.
 
 ## License

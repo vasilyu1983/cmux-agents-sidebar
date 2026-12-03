@@ -3,6 +3,7 @@
 # Starts a coding-agent tool with the account that belongs to the current folder.
 #   agent-run.sh <tool> [arguments for the tool...]
 #   agent-run.sh --which <tool>    prints the account name, or "default" for the tool's normal folder
+#   agent-run.sh <claude|codex|agy> --packet <file> <n> <hash>    starts a worker from block <n> of a lead's packet file
 # Accounts and rules come from ~/.config/cmux/agents-accounts (see examples/agents-accounts.example).
 # Without that file the tool starts exactly as before. AGENT_ACCOUNT=<name> overrides the rules for one start.
 # AGENT_PROFILE=<name> adds the arguments of that profile line of ~/.config/cmux/agents-profiles (see
@@ -22,8 +23,56 @@ case "$tool" in
   codex) var=CODEX_HOME ;;
   opencode) var=XDG_DATA_HOME ;;
   grok) var=GROK_HOME ;;
+  # Antigravity has one account, so it starts here only from a packet, by its fixed word, with no folder variable.
+  agy) [ "${1:-}" = "--packet" ] && [ "$which_only" = 0 ] || die "agy starts here only with --packet" ;;
   *) die "no account support for this tool (supported: claude, codex, opencode, grok)" ;;
 esac
+
+# A packet start: the panel's Launch button runs "agent-run.sh <tool> --packet <file> <n> <hash>". The prompt is the
+# COMMON block and block <n> of the lead's packet, built here as lane-start.sh builds it, and it reaches the tool as
+# one argument: no shell reads its text. <hash> is the prompt's hash when the panel listed it (label-tabs.py
+# packet_hash), so a file changed since then refuses the start. Any doubt about the file or the number refuses too.
+packet=""
+if [ "${1:-}" = "--packet" ]; then
+  [ "$which_only" = 0 ] && [ $# -eq 4 ] || die "usage: agent-run.sh <claude|codex|agy> --packet <file> <n> <hash>"
+  case "$tool" in claude | codex | agy) ;; *) die "--packet starts claude, codex or agy only" ;; esac
+  packet="$2"; block_n="$3"; want="$4"
+  [[ "$packet" =~ ^/private/tmp/claude/session-prompts-[A-Za-z0-9._-]+\.md$ ]] || die "the packet must be /private/tmp/claude/session-prompts-<name>.md"
+  # /tmp is shared: only a folder of yours that no one else can write keeps another user from swapping the file.
+  folder_mode="$(ls -ld /private/tmp/claude 2>/dev/null)"
+  ! [ -L /private/tmp/claude ] && [ -O /private/tmp/claude ] && [[ "$folder_mode" =~ ^d....-..-. ]] ||
+    die "/private/tmp/claude must be your folder, writable by you only"
+  # -f follows a link, so the link test comes first.
+  ! [ -L "$packet" ] && [ -f "$packet" ] || die "the packet is not a regular file"
+  [ -O "$packet" ] || die "the packet is not yours"
+  [[ "$block_n" =~ ^[0-9]{1,3}$ ]] || die "the block number must be digits"
+  [[ "$want" =~ ^[0-9a-f]{16}$ ]] || die "the hash must be 16 hex digits"
+  # block <heading pattern>: the text under that "## " heading, up to the next "## " heading (as in lane-start.sh).
+  block() { awk -v p="$1" '/^## / { on = ($0 ~ p) ; next } on' "$packet"; }
+  session="$(block "^## Session $block_n:")"
+  [ -n "$session" ] || die "no block '## Session $block_n:' in the packet"
+  # Two blocks with one number would launch as one prompt; the panel shows one card for them.
+  [ "$(awk -v p="^## Session $block_n:" '$0 ~ p { c++ } END { print c + 0 }' "$packet")" = 1 ] ||
+    die "the packet has more than one '## Session $block_n:' block"
+  prompt="$(block '^## COMMON')
+
+$session"
+  # A prompt that starts with "-" would read as an option of the tool.
+  case "$prompt" in -*) die "the prompt starts with '-'; put a line of text first under '## COMMON'" ;; esac
+  got="$(printf '%s' "$prompt" | shasum -a 256)" || die "shasum failed; the prompt is not checked"
+  [ "${got:0:16}" = "$want" ] || die "the packet changed since the panel listed it; open it again before you launch"
+  if [ "$tool" = agy ]; then set -- -i "$prompt"; else set -- "$prompt"; fi
+fi
+
+# The launch record: the panel marks the packet card "launched" and links it to this tab. It holds the tab id, the
+# packet path, the block number and the time; no prompt text. Outside a cmux tab there is no tab to link.
+note_launch() {
+  [ -n "$packet" ] && [[ "${CMUX_SURFACE_ID:-}" =~ ^[0-9A-Fa-f-]{36}$ ]] || return 0
+  # The folder is made with mode 700, as the watcher makes it; the file with mode 600.
+  (umask 077 && mkdir -p "$HOME/.cache/cmux-agents" &&
+    printf '%s\t%s\t%s\t%s\n' "$CMUX_SURFACE_ID" "$packet" "$block_n" "$(date +%s)" >>"$HOME/.cache/cmux-agents/launches") ||
+    echo "agent-run: the launch is not recorded; the panel will not mark it" >&2
+}
 
 # The profile: "profile <tool> <name> <arguments...>". A word that starts with "~/" means your home folder.
 extra=()
@@ -54,6 +103,7 @@ start() {
   real="$(command -v "$tool")" || die "$tool is not on PATH"
   # A copy or link of this script named like the tool would call itself without end.
   [ "$real" -ef "$0" ] && die "$tool on PATH is this script; call the real tool from a shell function"
+  note_launch
   # In a cmux tab the tool's name is a shell function that runs cmux's own wrapper, and the wrapper adds
   # the hooks that report the session to cmux. A script does not see that function, so it calls the wrapper.
   local wrap=""
@@ -68,6 +118,7 @@ start() {
   exec "$tool" ${extra[@]+"${extra[@]}"} "$@"
 }
 
+[ "$tool" = agy ] && start "$@"
 [ -f "$conf" ] || start "$@"
 
 known=" default "; best=""; best_len=-1; fallback=""; count=0; n=0
