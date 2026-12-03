@@ -100,9 +100,21 @@ const filter = () => { const c = filterS() ?? saved().c; return FILTERS.some((f)
 const FILTERS = [["needs", "!", "needs you"], ["done", "✓", "finished, not seen"], ["working", "▶", "working"], ["ctx", "80%", "context 80% or more"], ["pr", "PR", "has a PR"], ["idle", "1h+", "idle for 1 hour or more"], ["you", "you", "the next step is yours"], ["push", "push", "commits that no remote holds"]];
 // "Next: you push both repos": the next step is the reader's when the line starts with "you" or "owner".
 const yours = (next) => /^(you|owner)\b/i.test(next ?? "");
+// The kind of a step that names the owner, for its NEEDS YOU card: "run", "decide", "review" or "you"; "" when the
+// line says the owner has nothing to do. The rules and their order are those of classify_wait in the workflow audit
+// (analyze.py): a run verb at the start wins, so "you run the merge command" is run, not decide.
+const stepTag = (next) => {
+  const n = String(next ?? "").toLowerCase().replace(/^[*_ .]+|[*_ .]+$/g, "");
+  if (/^(nothing\b|none\b|no action)/.test(n) || n.includes("nothing from you")) return "";
+  if (/^(you |the owner |owner )?(run|paste|type|execute|copy|push|restart|reload|install|log ?in|grant|start|stop|add|set|open)\b/.test(n)) return "run";
+  if (/approv|merge|confirm|go-ahead|go ahead|\byes\b|decid|choose|pick|answer|reply|\bsay\b|tell me|which|whether|sign[- ]off|green[- ]light/.test(n)) return "decide";
+  if (/\brun\b|\btype\b|paste|execute|install|log ?in|login|auth|restart|reload|open |grant|set |add .*(key|secret|token)|!/.test(n)) return "run";
+  if (/review|read|check|look|verify|test|try|inspect|confirm/.test(n)) return "review";
+  return "you";
+};
 // sess.look is the state the row shows (lookOf); sess.done marks "finished, not seen". Without them, the cmux status counts.
 const chipHit = (id, a, sess, epoch) =>
-  id === "needs" ? (sess.look ?? a.status) === "needs_input"
+  id === "needs" ? (sess.look ?? a.status) === "needs_input" || owes(a, sess)
     : id === "done" ? Boolean(sess.done)
     : id === "working" ? (sess.look ?? a.status) === "working"
     : id === "ctx" ? sess.ctx >= 80
@@ -216,6 +228,9 @@ function sessionsOf(w) {
       // "next you push": the last "Next:" line of the last reply. "comp 3": compactions. "ahead 2": commits that
       // no remote holds. "dup": another live session works in the same folder on the same branch.
       else if (f.startsWith("next ")) s.next = f.slice(5);
+      // "cmd git push": the whole first `...` span of that line, uncut: the only text a Copy button copies. The
+      // "next" text is cut and loses its marks, so it is never copied as a command.
+      else if (f.startsWith("cmd ")) s.cmd = f.slice(4);
       else if (/^comp \d{1,4}$/.test(f)) s.comp = Number(f.slice(5));
       else if (/^ahead \d{1,3}$/.test(f)) s.ahead = Number(f.slice(6));
       else if (f === "dup") s.dup = true;
@@ -332,6 +347,9 @@ const lookOf = (a, sess) =>
     : a.status !== "ended" && sess.state ? sess.state
     : a.status === "working" || a.status === "needs_input" || a.status === "ended" ? a.status
     : sess.screen === "asks" ? "needs_input" : sess.screen === "working" ? "working" : a.status;
+// A session whose turn ended with a step for the owner ("Next: you run ...") waits for the owner as an ask does, so
+// NEEDS YOU and its head count hold it too. Not while its subagents run: it waits on them first. Its state stays idle.
+const owes = (a, sess) => lookOf(a, sess) === "idle" && yours(sess.next) && runningKids(a, sess) === 0 && stepTag(sess.next) !== "";
 // A session whose next step is the reader's has the orange of "needs you", as its pill and its chip. Only a session
 // that is blocked on a prompt also has the fill and the halo.
 const yourTurn = (row) => (row.pills ?? []).some((p) => p.id === "you");
@@ -572,6 +590,7 @@ const view = computed(() => {
       // the turn end while another tab had the focus (unseenTabs).
       sess.done = sess.look === "idle" && (Boolean(tab?.hasUnread) || (Boolean(tab?.id) && unseenTabs().split(",").includes(tab.id)));
       const agentsWait = onAgents(a, sess);
+      const owed = !earlier && owes(a, sess);
       // Every row has the same two lines, so a row keeps its height when its state changes and the list does not jump.
       const settled = (sess.look === "idle" && !sess.done) || sess.look === "ended";
       const stalled = /^\[[^\]]* \?\]/.test(tabTitle);
@@ -637,7 +656,15 @@ const view = computed(() => {
         canSend: Boolean(commandsOf(a).send) && !sess.ended && a.status !== "ended",
         // When the wait began, for a NEEDS YOU card: the state time of cmux for an ask, else the last activity (a menu
         // read from the screen, where cmux reports no ask).
-        askedAt: sess.look === "needs_input" ? (a.status === "needs_input" && a.sinceEpoch) || a.lastActivityAt || 0 : 0,
+        // A step for the owner waits since the last activity: the end of the turn.
+        askedAt: sess.look === "needs_input" ? (a.status === "needs_input" && a.sinceEpoch) || a.lastActivityAt || 0
+          : owed ? a.lastActivityAt || 0 : 0,
+        // A NEEDS YOU card: "asked" for an ask, else the kind of the owner's step. A "run" card with a "cmd" field
+        // copies that exact command; without one it has no Copy button.
+        owed,
+        tag: sess.look === "needs_input" ? "asked" : owed ? stepTag(sess.next) : "",
+        // A command with a control character (a line end would run it on paste) gets no Copy: fail closed.
+        copyStep: owed && !/[\x00-\x1f\x7f]/.test(sess.cmd ?? "") ? sess.cmd ?? "" : "",
         // Why the session waits, and its context share when that is 80% or more (the row shows it in red).
         wait: agentsWait ? "agents running" : sess.look === "needs_input" ? sess.wait ?? "" : "",
         // The menu of the row is built with it, so the key also carries the files of "Open config".
@@ -764,25 +791,26 @@ const view = computed(() => {
     });
     if (rows.length === 0) idle.push(out.pop());
     // A folded group still reports its waiting sessions to the top block.
-    for (const r of rows) if (r.look === "needs_input") waiting.push({ ...r, key: "n:" + r.key, needsCard: true });
+    for (const r of rows) if (r.look === "needs_input" || r.owed) waiting.push({ ...r, key: "n:" + r.key, needsCard: true });
     for (const r of rows) flat.push({ ...r, age: epoch - (r.agent.lastActivityAt ?? epoch) });
     // A pinned session shows in the top block, also while its group is folded, and not a second time in the group.
     for (const r of rows) if (isPinned(w, r)) { r.pinned = true; pinned.push({ ...r, key: "p:" + r.key }); }
     // A search looks inside folded groups too: a match in a folded group must show.
     if (collapsed()[w.id] && !query().trim()) continue;
     // A waiting session also shows in the top block; its copy in the workspace has its own key.
-    for (const r of rows) if (!r.pinned) expand(r.look === "needs_input" ? { ...inGroup(r), key: r.key + ":w" } : inGroup(r), out);
+    for (const r of rows) if (!r.pinned) expand(r.look === "needs_input" || r.owed ? { ...inGroup(r), key: r.key + ":w" } : inGroup(r), out);
   }
-  // "Needs you": every waiting session of every workspace, longest wait first, above the groups.
-  waiting.sort((x, y) => (x.agent.sinceEpoch ?? 0) - (y.agent.sinceEpoch ?? 0));
+  // "Needs you": every waiting session of every workspace (an ask or a step for the owner), longest wait first, above
+  // the groups. A wait with no known start sorts first.
+  waiting.sort((x, y) => x.askedAt - y.askedAt);
   if (byState()) {
     // Sections in the order in which they need the owner; inside a section, the most recent activity first.
     const SECTIONS = [
-      ["NEEDS YOU", "#FF9F0A", (r) => r.look === "needs_input"],
-      ["FINISHED · NOT SEEN", "#BF5AF2", (r) => r.done],
+      ["NEEDS YOU", "#FF9F0A", (r) => r.look === "needs_input" || r.owed],
+      ["FINISHED · NOT SEEN", "#BF5AF2", (r) => r.done && !r.owed],
       ["RUNNING", "#4DA3FF", (r) => r.look === "working"],
-      ["RECENT", "#34C759", (r) => r.look === "idle" && !r.done && r.age <= 3600],
-      ["IDLE", "#A0A0A5", (r) => r.look === "idle" && !r.done && r.age > 3600],
+      ["RECENT", "#34C759", (r) => r.look === "idle" && !r.done && !r.owed && r.age <= 3600],
+      ["IDLE", "#A0A0A5", (r) => r.look === "idle" && !r.done && !r.owed && r.age > 3600],
       ["ENDED", "#A0A0A5", (r) => r.look === "ended"],
     ];
     const list = [];
@@ -1119,7 +1147,8 @@ const headLimits = computed(() => {
 
 const counts = computed(() => {
   const all = data.workspaces() ?? [];
-  const c = { working: 0, needs_input: 0, idle: 0, ended: 0 };
+  // owed: idle sessions whose next step is the owner's. They stay in idle too; the head adds them to "need you".
+  const c = { working: 0, needs_input: 0, idle: 0, ended: 0, owed: 0 };
   for (const w of all) {
     // One live agent per tab (matching onePerTab in the list), and ended runs of one tab count as one.
     const models = sessionsOf(w);
@@ -1127,6 +1156,7 @@ const counts = computed(() => {
       const sess = sessFields(models, tab);
       const status = sess.state ? sess.state : onAgents(a, sess) ? "idle" : a.status;
       if (c[status] !== undefined) c[status] += 1;
+      if (owes(a, sess)) c.owed += 1;
     }
     const folded = new Set();
     for (const a of w.agents ?? []) {
@@ -1870,6 +1900,8 @@ const card = (entry, row) => row
 const NEED_CUE_SECS = 600;
 const needText = (r, epoch) => {
   const waited = r.askedAt ? Math.max(0, epoch - r.askedAt) : -1;
+  // A step for the owner: the step itself is on the second line, so the card adds only the wait.
+  if (r.owed) return waited >= 0 ? "waiting " + fmtElapsed(waited) : "wait time not known";
   return [waited >= 0 ? "waiting " + fmtElapsed(waited) : "wait time not known", waited >= NEED_CUE_SECS ? "no auto-approve" : "",
     r.wait ? "" : "reason not read yet", /permission/.test(r.wait) ? "allow or deny in its tab" : "answer in its tab"].filter(Boolean).join(" · ");
 };
@@ -1877,11 +1909,17 @@ const needText = (r, epoch) => {
 function agentRow(entry) {
   const hot = () => entry().look === "needs_input" || entry().stalled;
   const need = () => needText(entry(), data.clock()?.epoch ?? 0);
-  // Text only: a tap on the card opens the tab, as on any row; there is no approve target.
+  // The tag first ("asked", "run", "decide", "review", "you"), then the wait. A tap on the card opens the tab, as on any
+  // row; there is no approve target. A "run" card with an exact command copies it: the owner pastes and runs it, the
+  // panel runs nothing.
   const needLine = entry().needsCard ? [HStack({ spacing: 0 }, [
+    Text(() => entry().tag).font(11).monospaced().weight("semibold").lineLimit(1).fixedSize().color(ORANGE).paddingTrailing(6),
     Text(need).font(11).monospaced().lineLimit(1).truncation("tail").help(need)
       .color(() => (need().includes("no auto-approve") ? ORANGE : META)),
     Spacer(),
+    optional("copy", () => entry().tag === "run" && Boolean(entry().copyStep), () => Text("Copy").font(10.5).weight("medium").color(BLUE_TEXT).paddingLeading(6)
+      // The hover shows the exact text that Copy writes, so the owner sees the whole command before pasting it.
+      .help(() => "copies: " + entry().copyStep).onTap(() => clipboard.write(entry().copyStep))),
   ])] : [];
   return card(entry, HStack({ spacing: 6 }, [gutter(entry), VStack({ spacing: 4 }, [
     titleLine(entry),
@@ -2021,7 +2059,7 @@ sidebar(() =>
       Text("Agents").font(14).monospaced().weight("semibold").lineLimit(1).fixedSize(),
       Spacer(),
       // One count per state in words: orange needs you, blue working, green idle. Then the cost estimate.
-      headCount(() => counts().needs_input, "need you", ORANGE, "needs"),
+      headCount(() => counts().needs_input + counts().owed, "need you", ORANGE, "needs"),
       headCount(() => counts().working, "working", BLUE_TEXT, "working"),
       // The idle chip means idle for 1 hour or more, and this count holds every idle session: no tap.
       headCount(() => counts().idle, "idle", "#34C759"),
