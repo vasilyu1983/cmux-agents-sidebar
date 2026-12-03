@@ -1572,5 +1572,44 @@ check("a packet gives READY TO LAUNCH cards whose Launch runs only agent-run.sh 
   ctx.__setData("workspaces", JSON.stringify(workspaces));
 });
 
+// Report back: a worker launched from a packet links to its lead; a report gets "Paste report into <lead>", which
+// runs only report-send.sh with five ids in a tab of its own. No lead session id, a lead name on two tabs or no
+// report gives no item (fail closed); a pasted report leaves the lead's count.
+check("a launched worker shows its lead, and Paste report runs only report-send.sh with ids", () => {
+  const P = "/private/tmp/claude/session-prompts-demo.md", H = "0123456789abcdef";
+  const W = (n) => "99999999-0000-0000-0000-00000000000" + n, WS = "99999999-0000-0000-0000-0000000000AA";
+  const SIDL = "aaaaaaaa-1111-2222-3333-444444444444", SIDW = "bbbbbbbb-1111-2222-3333-444444444444";
+  const crewData = (worker, lead = "lead-1: sonnet · sess " + SIDL, more = []) => ctx.__setData("workspaces", JSON.stringify([{
+    id: WS, title: "crew", directory: "/work/crew", color: "#336699", selected: true, unread: 0,
+    description: ["/work/crew", "@home: " + HOME, "@packets: " + P + "=4=lead-1=" + W(2) + "=" + H + "=Report back",
+      lead, "wk-2: sonnet · sess " + SIDW + (worker ? " · " + worker : "")].join(" | "),
+    tabs: [tab(1, "[lead-1] t", { id: W(1) }), tab(2, "[wk-2] t", { id: W(2).toLowerCase() }), ...more],
+    agents: [agent("lead-1", W(1), "idle", "claude"), agent("wk-2", W(2).toLowerCase(), "idle", "claude")], prs: [],
+  }]));
+  const texts = () => withText(() => true).map((n) => n.props.text);
+  const paste = () => withText((t) => t === "Paste report into lead-1");
+  crewData("report ready");
+  must(texts().includes("← lead-1") && texts().includes("1 report"), "no lead pill or report count: " + texts().join(" | "));
+  must(paste().length === 1, "Paste report items: " + paste().length);
+  const before = cmuxCalls().length;
+  tap(paste()[0]);
+  const calls = cmuxCalls().slice(before);
+  must(calls.length === 1 && calls[0].method === "surface.create" && calls[0].params.workspace_id === WS && String(calls[0].params.focus) === "false"
+    && calls[0].params.initial_command === "\"$SHELL\" -lic '\"$HOME/.config/cmux/scripts/report-send.sh\" "
+      + [W(2).toLowerCase(), SIDW, W(1), WS, SIDL].join(" ") + "'", "Paste report: " + JSON.stringify(calls));
+  for (const m of withText((t) => t === "›")) tap(m);
+  mustContain(textOf(), "wk-2 idle (report)");
+  mustContain(textOf(), "ready: Paste report into lead-1 (row menu)");
+  crewData("report pasted");
+  must(texts().includes("pasted") && !texts().includes("1 report"), "a pasted report still counts: " + texts().join(" | "));
+  crewData("report ready", "lead-1: sonnet");
+  must(texts().includes("← lead-1") && paste().length === 0, "a lead with no session id got a Paste item");
+  crewData("report ready", undefined, [tab(3, "[lead-1] other", { id: W(3) })]);
+  must(!texts().includes("← lead-1") && paste().length === 0, "a lead name on two tabs still links");
+  crewData("");
+  must(texts().includes("← lead-1") && paste().length === 0, "a worker with no report got a Paste item");
+  ctx.__setData("workspaces", JSON.stringify(workspaces));
+});
+
 console.log(failed === 0 ? "\nOK: all checks passed (runtime: " + path.basename(path.dirname(runtimePath)) + ")" : "\nFAILED: " + failed + " check(s)");
 process.exit(failed === 0 ? 0 : 1);
