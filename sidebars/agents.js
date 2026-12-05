@@ -910,9 +910,9 @@ const view = computed(() => {
   // "Needs you": every waiting session of every workspace (an ask or a step for the owner), longest wait first, above
   // the groups. A wait with no known start sorts first.
   waiting.sort((x, y) => x.askedAt - y.askedAt);
-  // READY TO LAUNCH comes after NEEDS YOU: a launch is the owner's step too, but nothing waits on a dialog.
-  const cards = readyCards();
-  const ready = cards.length ? [{ key: "h:ready", kind: "header", needsYou: true, wsTitle: "READY TO LAUNCH", wsColor: BLUE_TEXT, count: cards.length }, ...cards] : [];
+  // READY TO LAUNCH is hidden: the owner does not launch workers from packets. The packets still link workers to
+  // their leads (crew). To show the block again, put back: readyCards() under a "READY TO LAUNCH" header.
+  const ready = [];
   if (byState()) {
     // Sections in the order in which they need the owner; inside a section, the most recent activity first.
     const SECTIONS = [
