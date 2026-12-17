@@ -4,6 +4,7 @@
 # Run it in a cmux tab (it needs the cmux socket). It starts the refresh loop in the background, apart from the tab,
 # and returns: closing the tab does not stop the loop. A second run stops the running loop and starts a fresh one,
 # so the same command also repairs a loop that lost cmux. "agents-watch.sh --stop" only stops it.
+# "agents-watch.sh --start" leaves a running loop alone and only shows the panel; it starts a loop when none runs.
 # The loop's process id is kept in ~/.cache/cmux-agents/watch.pid, its error lines in ~/.cache/cmux-agents/watch.log.
 here="$(cd "$(dirname "$0")" && pwd)"
 # label-tabs.py needs Python 3.11 or newer (tomllib). A tab that cmux starts can have a PATH where python3 is the
@@ -46,6 +47,11 @@ umask 077
 mkdir -p "$cache"
 old="$(cat "$pidfile" 2>/dev/null)"
 if [[ "$old" =~ ^[0-9]+$ ]] && ps -p "$old" -o command= 2>/dev/null | grep -q 'agents-watch.sh --loop'; then
+  if [ "${1:-}" = "--start" ]; then
+    cmux right-sidebar set custom agents --no-focus >/dev/null || echo "agents-watch: the panel did not open; check 'cmux sidebar validate agents'" >&2
+    echo "agents-watch: the loop already runs ($old); left as it is"
+    exit 0
+  fi
   kill "$old" && echo "agents-watch: stopped the running loop ($old)"
 fi
 [ "${1:-}" = "--stop" ] && { rm -f "$pidfile"; exit 0; }
