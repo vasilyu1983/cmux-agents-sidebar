@@ -397,7 +397,7 @@ You need:
    bash install.sh --no-statusline
    ```
 
-3. Open a tab in cmux and start the watcher. It runs in the background, so you can close the tab afterwards. Run it again to restart it, or with `--stop` to stop it. When it stops, the panel header shows `watcher off`.
+3. Open a tab in cmux and start the watcher. It runs in the background, so you can close the tab afterwards. Run it again to restart it, with `--start` to start it only when it does not run, or with `--stop` to stop it. When it stops, the panel header shows `watcher off`.
 
    ```sh
    ~/.config/cmux/scripts/agents-watch.sh
@@ -470,13 +470,13 @@ The panel works without the other files. You then get the rows, the status, the 
 
 ### Optional: a palette entry and a shortcut
 
-Add this to the `actions` object in `~/.config/cmux/cmux.json`, then run `cmux config validate` and `cmux reload-config`.
+Add this to the `actions` object in `~/.config/cmux/cmux.json`, then run `cmux config validate` and `cmux reload-config`. The `Agents` shortcut (Ctrl+Cmd+A) shows the panel and starts the watcher only when it does not run, for example after a restart of the Mac.
 
 ```json
 "agents-panel": {
   "type": "command",
   "title": "Agents",
-  "command": "~/.config/cmux/scripts/agents-watch.sh",
+  "command": "~/.config/cmux/scripts/agents-watch.sh --start; exit",
   "target": "newTabInCurrentPane",
   "shortcut": "cmd+ctrl+a",
   "palette": true
