@@ -257,6 +257,16 @@ function sessionsOf(w) {
         const m = /^state (working|idle|needs_input)$/.exec(f);
         if (m) s.state = m[1];
       }
+      else if (f.startsWith("asked ")) {
+        // "asked 1797935044": epoch seconds when the session started waiting (e.g. Antigravity DB).
+        const m = /^asked ([1-9]\d{8,11})$/.exec(f);
+        if (m) s.asked = Number(m[1]);
+      }
+      else if (f.startsWith("steps ")) {
+        // "steps 2/5: Patch extractor": active checklist progress from update_steps.
+        const m = /^steps (\d{1,3})\/([1-9]\d{0,2})(?:: (.*))?$/.exec(f);
+        if (m && Number(m[1]) <= Number(m[2])) s.steps = { done: Number(m[1]), total: Number(m[2]), current: (m[3] ?? "").slice(0, 48) };
+      }
       else if (f.startsWith("tool ")) {
         // "tool agy": identifies the tool for resume commands and display when cmux kind is generic.
         const m = /^tool ([a-z][a-z0-9-]{0,11})$/.exec(f);
@@ -393,7 +403,10 @@ function fmtAgo(secs) {
 
 // Right-aligned time column: live elapsed for in-flight states (ticks with
 // the 1s clock), the time since the last activity for settled ones.
-function timeText(a, epoch) {
+function timeText(a, epoch, look, asked) {
+  if (look === "needs_input" && asked) {
+    return fmtElapsed(epoch - asked);
+  }
   if ((a.status === "working" || a.status === "needs_input") && a.sinceEpoch) {
     return fmtElapsed(epoch - a.sinceEpoch);
   }
@@ -667,9 +680,10 @@ const view = computed(() => {
       const liveInTab = (w.agents ?? []).some((b) => b !== a && b.status !== "ended" && b.panelId === a.panelId);
       if (a.status === "ended" && !showEnded()
           && (liveInTab || epoch - (a.lastActivityAt ?? 0) > ENDED_VISIBLE_SECS)) continue;
+      const ms = sessFields(models, tab);
       if (!matches(tabTitle) && !matches(a.title) && !matches(a.name) && !matches(a.kind)
-          && !matches(w.title) && !matches(a.directory) && !matches(models[sessionName(tabTitle)]?.acct) && !matches(accountMarks().tabs[String(tab?.id ?? "").toUpperCase()])
-          && !matches(models[sessionName(tabTitle)]?.prompt)) continue;
+          && !matches(w.title) && !matches(a.directory) && !matches(ms.acct) && !matches(accountMarks().tabs[String(tab?.id ?? "").toUpperCase()])
+          && !matches(ms.prompt) && !matches(ms.title)) continue;
       // Fields come by session name; the screen state of a tool without a session name comes by tab id.
       // An ended run in a tab that hosts a live session is an earlier run of that tab. The data of the tab (marks,
       // model, cost, request, focus) belongs to the live session, so the earlier run shows none of it.
@@ -703,11 +717,17 @@ const view = computed(() => {
       if (filter() && !chipHit(filter(), a, sess, epoch)) continue;
       // Subagents: what cmux reports; when it reports none, what label-tabs.py found in the Claude Code records.
       const subs = (a.children ?? []).length > 0 ? null : sess.subs;
+      const promptText = (earlier ? [] : [sess.prompt, tab?.latestPrompt]).map((t) => String(t ?? "").replace(/\s+/g, " ").trim())
+        .find((t) => t && !/^(<|\[SYSTEM)/.test(t))?.slice(0, 120) ?? "";
+      const stepLine = sess.steps && sess.steps.done < sess.steps.total
+        ? sess.steps.done + "/" + sess.steps.total + (sess.steps.current ? " · " + sess.steps.current : "") : "";
       rows.push({
         // Order for the attention sort: asked, in a loop of failed tool calls, finished not seen, stalled, context
         // nearly full, working, idle, ended.
         rank: sess.look === "needs_input" ? 0 : sess.loop ? 1 : sess.done ? 2 : stalled ? 3 : sess.ctx >= 80 ? 4 : sess.look === "working" ? 5 : sess.look === "idle" ? 6 : 7,
         look: sess.look,
+        tool: sess.tool ?? "",
+        asked: sess.asked ?? 0,
         done: sess.done,
         // The second line: "asked" when the agent asks a question or waits for a permission, "finished · not seen"
         // when its turn ended and the tab is unread, "quiet 20m+" when it stalled. "from screen": the state comes
@@ -728,17 +748,18 @@ const view = computed(() => {
         // Work marks (pillsOf): a duplicate session, commits that no remote holds, 3 or more compactions.
         // The request the session works on: what label-tabs.py read from the transcript, else what cmux reports.
         // A text that starts with "<" or "[SYSTEM" is a notice that the tool added, not a request of the user.
-        prompt: (earlier ? [] : [sess.prompt, tab?.latestPrompt]).map((t) => String(t ?? "").replace(/\s+/g, " ").trim())
-          .find((t) => t && !/^(<|\[SYSTEM)/.test(t))?.slice(0, 120) ?? "",
+        prompt: promptText,
         // After the pills, a bare "next" label when the text of the line is the next step and not the request.
         // A row with a "+N" pill has no room for the label.
         rawPills: pillsOf(a, sess, w),
         nextl: sess.look !== "needs_input" && sess.look !== "working" && Boolean(sess.next),
         // The second line: why it waits ("agents running" for a session on its agents); else what comes next for a
-        // session that does not work; else "agents running" for an idle one whose subagents run; else the request.
+        // session that does not work; else "agents running" for an idle one whose subagents run; else active steps
+        // when working or when the last prompt is short; else the request.
         line2: earlier ? (runs.length > 1 ? runs.length + " earlier runs in this tab" : "earlier run in this tab")
           : (agentsWait && "agents running") || (sess.look === "needs_input" && sess.wait) || (sess.look !== "working" && sess.next)
-            || (sess.look === "idle" && runningKids(a, sess) > 0 && "agents running") || "",
+            || (sess.look === "idle" && runningKids(a, sess) > 0 && "agents running")
+            || ((sess.look === "working" || promptText.length <= 12) && stepLine) || "",
         // The end of the second line, in three columns: the model (the tool when no model is known), the context
         // share (yellow from 50%; from 80% it is a red pill, not a column value) and the cost.
         model: String(sess.model ?? "").split(" ")[0] || String(a.kind ?? ""),
@@ -757,10 +778,9 @@ const view = computed(() => {
         safe: Boolean(sess.ended && sess.safe),
         // A message box in the details: only for a live session of a tool that takes typed text (sendCommand).
         canSend: Boolean(commandsOf(a).send) && !sess.ended && a.status !== "ended",
-        // When the wait began, for a NEEDS YOU card: the state time of cmux for an ask, else the last activity (a menu
-        // read from the screen, where cmux reports no ask).
-        // A step for the owner waits since the last activity: the end of the turn.
-        askedAt: sess.look === "needs_input" ? (a.status === "needs_input" && a.sinceEpoch) || a.lastActivityAt || 0
+        // When the wait began, for a NEEDS YOU card: authoritative wait start (e.g. Antigravity DB), else cmux
+        // state time for an ask, else last activity (screen menu). A step for the owner waits since last activity.
+        askedAt: sess.look === "needs_input" ? sess.asked || (a.status === "needs_input" && a.sinceEpoch) || a.lastActivityAt || 0
           : owed ? a.lastActivityAt || 0 : 0,
         // A NEEDS YOU card: "asked" for an ask, else the kind of the owner's step. A "run" card with a "cmd" field
         // copies that exact command; without one it has no Copy button.
@@ -780,9 +800,10 @@ const view = computed(() => {
         // what the row or its band already shows (tool, cost, context share, title). Three groups, in this order:
         // run (how the session runs), work (where it works), history (what was asked).
         info: [
-          ["state", (agentsWait ? STATUS.idle : sess.look === "ended" ? STATUS.ended : statusOf(a)).label + (sess.look === "ended" && sess.safe ? ": safe to close" : "") + (a.sinceEpoch && a.status !== "idle" ? " for " + fmtElapsed(epoch - a.sinceEpoch) : ""), "run"],
-          ["waits", agentsWait ? "agents running: its subagents still work after its turn ended" : a.status === "needs_input" ? sess.wait ?? "" : "", "run"],
-          ["next", a.status === "working" ? "" : sess.next ?? "", "run"],
+          ["state", (agentsWait ? STATUS.idle : STATUS[sess.look] ?? statusOf(a)).label + (sess.look === "ended" && sess.safe ? ": safe to close" : "") + (sess.look === "needs_input" && sess.asked ? " for " + fmtElapsed(epoch - sess.asked) : a.sinceEpoch && a.status !== "idle" ? " for " + fmtElapsed(epoch - a.sinceEpoch) : ""), "run"],
+          ["waits", agentsWait ? "agents running: its subagents still work after its turn ended" : sess.look === "needs_input" ? sess.wait ?? "" : "", "run"],
+          ["next", sess.look === "working" ? "" : sess.next ?? "", "run"],
+          ["steps", sess.steps ? sess.steps.done + "/" + sess.steps.total + (sess.steps.current ? " · " + sess.steps.current : "") : "", "run"],
           ["report", sess.lead ? REPORT_LINE[sess.report]?.(sess.lead) ?? "" : "", "run"],
           // Problems form the "warn" group: amber lines on top of the details, one problem a line, with no label.
           ["errors", sess.err ? many(sess.err, "failed tool call or API error", "failed tool calls or API errors") : "", "warn"],
@@ -1267,7 +1288,7 @@ const counts = computed(() => {
     const models = sessionsOf(w);
     for (const { a, tab } of onePerTab(w)) {
       const sess = sessFields(models, tab);
-      const status = sess.state ? sess.state : onAgents(a, sess) ? "idle" : a.status;
+      const status = lookOf(a, sess);
       if (c[status] !== undefined) c[status] += 1;
       if (owes(a, sess)) c.owed += 1;
     }
@@ -1317,7 +1338,7 @@ function hiveUrl(mark, view, sel) {
       // Fields by session name, and by tab id for a tool without a session name (the context of a Codex tab).
       const sess = { ...(models[sessionName(tab?.title)] ?? {}), ...(models[String(tab?.id ?? "").toUpperCase()] ?? {}) };
       agents.push({
-        n: rowTitle(tab?.title ?? "") || a.title || a.name || "session", k: a.kind ?? "", s: a.status,
+        n: rowTitle(tab?.title ?? "") || a.title || a.name || "session", k: a.kind ?? "", s: lookOf(a, sess),
         i: tab?.id ?? "", w: w.id, f: mark ? mark.ws === w.id && mark.tab === tab?.id : Boolean(w.selected && tab?.focused), m: sess.model ?? "", u: sess.acct ?? "", x: sess.ctx ?? null, ...(sess.tok > 0 ? { z: sess.tok } : {}), c: sess.cost ?? "", p: sess.pr ?? "", l: sess.lane ?? "",
         // Subagents: what cmux reports for the agent; when it reports none, what label-tabs.py found on disk.
         ch: (a.children ?? []).length > 0
@@ -1808,7 +1829,7 @@ function limitRow(entry) {
 // The path is built from a fixed table of file names and a folder of plain characters below $HOME; no part comes from
 // a title or any other free text. A name with auth, credentials, .key, .pem or .claude.json is never offered.
 const CFG_USER = { claude: ["Claude", ["settings.json", "CLAUDE.md"]], codex: ["Codex", ["config.toml", "AGENTS.md"]], grok: ["Grok", ["config.toml"]],
-  opencode: ["OpenCode", ["opencode.json", "opencode.jsonc"]], gemini: ["Gemini CLI", ["settings.json", "GEMINI.md"]] };
+  opencode: ["OpenCode", ["opencode.json", "opencode.jsonc"]], gemini: ["Gemini CLI", ["settings.json", "GEMINI.md"]], agy: ["Antigravity", ["settings.json"]] };
 const CFG_PROJECT = ["CLAUDE.md", ".claude/settings.json", ".claude/settings.local.json", ".mcp.json", "AGENTS.md", ".codex/config.toml"];
 const CFG_NAMES = new Set([...Object.values(CFG_USER).flatMap((t) => t[1]), ...CFG_PROJECT]);
 const CFG_DIR = /^[A-Za-z0-9._-]{1,64}(?:\/[A-Za-z0-9._-]{1,64}){0,5}$/, CFG_NEVER = /auth|credentials|\.key|\.pem|\.claude\.json/i;
@@ -1894,10 +1915,11 @@ function rowMenu(entry) {
     : Button("Copy " + cmd.usage, () => clipboard.write(cmd.usage)));
   // A worker's report reaches its lead only on this click (sendReport).
   if (entry().reportTo) items.push(Divider(), Button("Paste report into " + entry().reportTo.lead, () => sendReport(entry())));
-  // The Yes item says when the session is busy, and when its tool cannot bring it back (/resume is Claude only).
+  // The Yes item says when the session is busy, and when its tool cannot bring it back (Claude and Antigravity can resume).
   const closeNote = () => {
-    const a = entry().agent, s = a.status === "working" ? "working" : a.status === "needs_input" ? "waiting" : "";
-    const n = [s, /claude/i.test(String(a.kind ?? "")) ? "" : "cannot resume"].filter(Boolean).join(", ");
+    const a = entry().agent, s = entry().look === "working" ? "working" : entry().look === "needs_input" ? "waiting" : "";
+    const canResume = /claude|agy|antigravity/i.test(String(a.kind ?? "") + " " + String(entry().tool ?? ""));
+    const n = [s, canResume ? "" : "cannot resume"].filter(Boolean).join(", ");
     return n ? " (" + n + ")" : "";
   };
   if (entry().surfaceId) items.push(Divider(), closeConfirm("Close Tab", () => "Yes, close " + who() + closeNote(), () => closeTabs(entry().wsId, [entry()])));
@@ -2037,7 +2059,7 @@ const titleLine = (entry) => {
     unreadBadge(entry),
     Spacer(),
     kidsBadge(entry),
-    cell(Text(() => timeText(a(), data.clock()?.epoch ?? 0))
+    cell(Text(() => timeText(a(), data.clock()?.epoch ?? 0, entry().look, entry().asked))
       .font(10).monospaced().lineLimit(1)
       // Grey reads 4.36:1 on the fill of the focused row, so the time is lighter there.
       .color(() => (entry().look === "needs_input" ? ORANGE : entry().focused ? TEXT2 : META)), 33, "trailing"),

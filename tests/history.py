@@ -792,18 +792,23 @@ check("two sessions in one checkout overlap by their transcripts while the file 
 git("commit", "-q", "-am", "a", cwd=ov("ov-a"))
 watcher.DIRTY.clear()
 check("their transcript overlap ends with the commit, not after 6 hours", watcher.overlap_marks(same, now) == {})
-# git that does not answer in time: the transcript pair stays (the fallback), and no other checkout is asked.
+# git that does not answer in time: the transcript pair stays (the fallback); 1 timeout does not stop other checkouts,
+# and after 3 timeouts remaining checkouts are skipped for the pass.
+git("init", "-q", "ov-c")
+git("init", "-q", "ov-d")
 asked = []
 def stuck(argv, **_limits):
     asked.append(argv)
     raise subprocess.TimeoutExpired(argv, watcher.GIT_SECONDS)
 real_run, watcher.run_bounded = watcher.run_bounded, stuck
 watcher.DIRTY.clear()
+watcher.DIRTY_TIMEOUTS[0] = 0
 with contextlib.redirect_stderr(errors):
-    kept = watcher.overlap_marks({**same, 13: ("s-c", "", [ov("ov-b")])}, now)
+    kept = watcher.overlap_marks({**same, 13: ("s-c", "", [ov("ov-b")]), 14: ("s-d", "", [ov("ov-c")]), 15: ("s-e", "", [ov("ov-d")])}, now)
 watcher.run_bounded = real_run
-check("when git gives no answer in time the transcript overlap stays and git is asked once in the pass",
-      kept == {11: ["overlap 1", "with app.py ↔ s-b"], 12: ["overlap 1", "with app.py ↔ s-a"]} and len(asked) == 1)
+watcher.DIRTY_TIMEOUTS[0] = 0
+check("when git gives no answer in time the transcript overlap stays, one slow repo does not block others, and git stops after 3 timeouts",
+      kept == {11: ["overlap 1", "with app.py ↔ s-b"], 12: ["overlap 1", "with app.py ↔ s-a"]} and len(asked) == 3)
 for sid in ("sid-a", "sid-b"):
     watcher.EDITS.pop(sid)
 watcher.DIRTY.clear()
@@ -922,7 +927,7 @@ check("a whole pass reads the OpenCode tab by its own busy rules, and the Codex 
 check("a whole pass marks the worker whose report was pasted, and its history row keeps its model",
       "report pasted" in parts.get("main-b2", "") and "report " not in parts.get("main-a1", "")
       and all(not str(r[4]).startswith("report") for r in (history_args[-1][0] if history_args else [None])))
-pass_rows, pass_links, pass_merged = history_args[-1] if history_args else ([], {}, [])
+pass_rows, pass_links, pass_merged, *_pass_extra = history_args[-1] if history_args else ([], {}, [], ())
 check("a whole pass hands the history the PR of each chip and the merged PRs that parse, with no title",
       pass_links == {"aaaaaaaa" + SID[8:]: 7} and pass_merged == [(7, 1796119200, 1796214600)])
 check("its PR row carries the session's cost",
@@ -965,6 +970,144 @@ check("Antigravity hive_agent keeps tool agy and never takes state as the model"
       watcher.hive_agent(["state idle", "tool agy", "Neon 4 medium", "ctx 22%"]) == {"k": "agy", "m": "Neon 4 medium", "x": 22})
 check("Antigravity slug matches derived name format",
       watcher.agy_slug("/Users/me/Projects/cosmic", agy_cid) == "cosmic-f3")
+# Antigravity approval screen, protobuf waiting/PR, subagent names/silent/timeline, model labels, incremental transcript, limits, ended title, config.
+agy_approval_screen = "\n".join([
+    "Run this command?",
+    "> 1. Yes, run command",
+    "  2. Yes, and always allow in this conversation for commands that start with 'glab'",
+    "  3. No, cancel",
+    "  ↑/↓ Navigate · tab Amend · ctrl+g edit/expand command · ctrl+r Review",
+    "esc to cancel                                              auto · Orchestrator · Gemini",
+])
+check("Antigravity command approval prompt reads as asks despite esc to cancel status bar",
+      watcher.screen_state(agy_approval_screen, "agy") == "asks")
+check("Antigravity spinner with esc to cancel reads as working",
+      watcher.screen_state("⣷ Running command... 3s\n>\nesc to cancel", "agy") == "working")
+check("Antigravity ask_question menu with ↑/↓ Navigate and esc to cancel reads as asks",
+      watcher.screen_state("> 1. Flat layout\n  2. Force graph\n  ↑/↓ Navigate\nesc to cancel", "agy") == "asks")
+check("Codex working screen with esc to interrupt still reads as working over an old menu",
+      watcher.screen_state("> 1. Yes, allow\nesc to interrupt", "codex") == "working")
+check("Antigravity model label handles versionless Gemini names",
+      watcher.agy_model_label("gemini-helium-xhigh") == "Helium xhigh"
+      and watcher.agy_model_label("gemini-4-neon-xhigh") == "Neon 4 xhigh")
+
+
+def _pb_varint(n):
+    out = bytearray()
+    while True:
+        b = n & 0x7F
+        n >>= 7
+        if n:
+            out.append(b | 0x80)
+        else:
+            out.append(b)
+            return bytes(out)
+
+
+def _pb_bytes(num, val):
+    return _pb_varint((num << 3) | 2) + _pb_varint(len(val)) + val
+
+
+def _pb_uint(num, val):
+    return _pb_varint((num << 3) | 0) + _pb_varint(val)
+
+
+def _make_agy_raw_summary(status=9, tool="run_command", cmd="glab", ts=1797935044, urls=()):
+    f21 = _pb_bytes(2, cmd.encode()) if cmd else b""
+    f56 = _pb_bytes(21, f21) if f21 else b""
+    meta = _pb_bytes(4, _pb_bytes(2, tool.encode())) + _pb_bytes(32, _pb_uint(1, ts))
+    step = _pb_uint(4, status) + _pb_bytes(5, meta) + (_pb_bytes(56, f56) if f56 else b"")
+    out = _pb_bytes(8, _pb_bytes(1, step))
+    for u in urls:
+        out += _pb_bytes(31, u.encode())
+    return out
+
+
+agy_full_box = tempfile.mkdtemp()
+agy_w_cid = "aaaaaaaa-1111-4111-8111-111111111111"
+agy_k_cid = "bbbbbbbb-2222-4222-8222-222222222222"
+import datetime as _datetime
+agy_now_iso = _datetime.datetime.fromtimestamp(time.time() - 900, _datetime.timezone.utc).isoformat()
+con2 = _sqlite3.connect(os.path.join(agy_full_box, "conversation_summaries.db"))
+con2.execute("CREATE TABLE conversation_summaries (conversation_id text, title text, status text, not_fully_idle numeric, workspace_uris text, last_modified_time text, parent_conversation_id text, agent_name text, raw_summary blob)")
+con2.execute("INSERT INTO conversation_summaries VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)",
+             (agy_w_cid, "Deploy Helper", "CASCADE_RUN_STATUS_RUNNING", 1, '["file:///Users/me/Projects/app"]',
+              agy_now_iso, "", "", _make_agy_raw_summary(9, "run_command", "glab", 1797935044, ("https://github.com/org/repo/pull/1276",))))
+con2.execute("INSERT INTO conversation_summaries VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)",
+             (agy_k_cid, "", "CASCADE_RUN_STATUS_RUNNING", 1, '[]', agy_now_iso, agy_w_cid, "dev-feature-reviewer", b""))
+con2.commit()
+con2.close()
+sums2 = watcher.agy_summaries([agy_w_cid], root=agy_full_box)
+check("Antigravity protobuf waiting step, PR URL, agent_name fallback, and silent running subagent are read",
+      sums2[agy_w_cid]["waiting"] == {"waits": "permission: glab", "since": 1797935044}
+      and sums2[agy_w_cid]["pr"] == "#1276"
+      and sums2[agy_w_cid]["subs"] == [1, 1, ["dev-feature-reviewer"]]
+      and sums2[agy_w_cid]["silent"] == 1)
+check("Antigravity unsafe command prefix falls back to permission prompt and non-waiting status gives None",
+      watcher._agy_waiting(_make_agy_raw_summary(9, "run_command", "rm -rf /", 1797935044)) == {"waits": "permission prompt", "since": 1797935044}
+      and watcher._agy_waiting(_make_agy_raw_summary(3, "run_command", "glab", 1797935044)) is None)
+agy_runs = watcher.agy_subagent_runs([agy_w_cid], root=agy_full_box)
+check("Antigravity subagent runs return parent, agent_name label, start and end",
+      len(agy_runs) == 1 and agy_runs[0][:2] == [agy_w_cid, "dev-feature-reviewer"] and agy_runs[0][3] >= agy_runs[0][2])
+
+agy_tr_cid = "cccccccc-3333-4333-8333-333333333333"
+agy_tr_dir = os.path.join(agy_full_box, "brain", agy_tr_cid, ".system_generated", "logs")
+os.makedirs(agy_tr_dir, exist_ok=True)
+agy_tr_path = os.path.join(agy_tr_dir, "transcript.jsonl")
+agy_brain_file = os.path.join(agy_full_box, "brain", agy_tr_cid, "scratch", "tmp.py")
+agy_src_file = "/Users/me/Projects/app/main.py"
+with open(agy_tr_path, "w") as fh:
+    fh.write(json.dumps({"type": "USER_INPUT", "content": "<USER_REQUEST>\na\n</USER_REQUEST>"}) + "\n")
+    fh.write(json.dumps({"type": "CHECKPOINT", "content": "summary"}) + "\n")
+    fh.write(json.dumps({"type": "PLANNER_RESPONSE", "model": "gemini-helium-xhigh", "input_tokens": 5000, "cache_read_tokens": 45000,
+                         "created_at": "2026-12-22T10:00:00Z", "thinking": "hmm",
+                         "tool_calls": [
+                             {"name": "edit_file", "args": {"Path": json.dumps(agy_src_file)}},
+                             {"name": "write_file", "args": {"Path": json.dumps(agy_brain_file)}},
+                             {"name": "update_steps", "args": {"steps": json.dumps([
+                                 {"title": "Read code", "status": "done"},
+                                 {"title": "Patch extractor", "status": "in_progress"},
+                                 {"title": "Run tests", "status": "pending"},
+                             ])}},
+                         ]}) + "\n")
+tr1 = watcher.agy_transcript(agy_tr_cid, root=agy_full_box)
+check("Antigravity incremental transcript extracts model, comp, unquoted edits (excluding brain/), inside counts, and steps",
+      tr1["model"] == "Helium xhigh" and tr1["comp"] == 1 and tr1["ctx"] == 5 and tr1["tok"] == 50000
+      and list(tr1["edits"].keys()) == [agy_src_file] and tr1["inside"]["tn"] == 3
+      and tr1["steps"] == "1/3: Patch extractor")
+agy_cache_file = os.path.expanduser(f"~/.cache/cmux-agents/{agy_tr_cid}.agy")
+check("Antigravity transcript cache is mode 0600",
+      os.path.isfile(agy_cache_file) and stat.S_IMODE(os.stat(agy_cache_file).st_mode) == 0o600)
+with open(agy_tr_path, "a") as fh:
+    fh.write(json.dumps({"type": "ERROR_MESSAGE", "error": "boom"}) + "\n")
+    for _ in range(5):
+        fh.write(json.dumps({"type": "GENERIC", "status": "ERROR", "exit_code": 1, "content": "fail"}) + "\n")
+tr2 = watcher.agy_transcript(agy_tr_cid, root=agy_full_box)
+check("Antigravity incremental transcript appends errors and detects loop >= 5 without double-counting",
+      tr2["comp"] == 1 and tr2["inside"]["tn"] == 3 and tr2["err"] == 6 and tr2["loop"] == 5)
+check("hive_agent excludes asked and steps from model",
+      watcher.hive_agent(["state needs_input", "tool agy", "asked 1797935044", "steps 2/5: Build", "Helium xhigh"])
+      == {"k": "agy", "m": "Helium xhigh"})
+
+saved_agy_root, watcher.AGY_ROOT = watcher.AGY_ROOT, agy_full_box
+limits_home = tempfile.mkdtemp()
+os.environ["HOME"] = limits_home
+os.makedirs(os.path.join(limits_home, ".gemini", "antigravity-cli"), exist_ok=True)
+with open(os.path.join(limits_home, ".gemini", "antigravity-cli", "settings.json"), "w") as fh:
+    fh.write("{}")
+check("all_limits detects agy via AGY_ROOT even without ~/.antigravity or agy-quota",
+      "agy,,,,0" in watcher.all_limits())
+check("config_part includes Antigravity settings.json",
+      "agy,,.gemini/antigravity-cli,settings.json" in watcher.config_part())
+os.environ["HOME"] = box
+saved_tabs_file, watcher.TABS_FILE = watcher.TABS_FILE, os.path.join(agy_full_box, "tabs.json")
+with open(watcher.TABS_FILE, "w") as fh:
+    json.dump({"TAB1": [agy_w_cid, "app-aa", "/Users/me/Projects/app", "agy"]}, fh)
+ended_agy = watcher.ended_tabs({"TAB1": ("surface:1", "[app-aa] agy", "workspace:1")}, set(), [])
+watcher.TABS_FILE = saved_tabs_file
+watcher.AGY_ROOT = saved_agy_root
+check("ended_tabs resolves Antigravity title from conversation_summaries.db when .seen is absent",
+      ended_agy.get("TAB1", ("", "", ""))[2] == "Deploy Helper")
 # Packets: the READY TO LAUNCH cards (packets_part, packet_leads, the writes of an Antigravity transcript) and the
 # --packet start of agent-run.sh. The packet must sit in /private/tmp/claude (the path rule is absolute): a unique
 # name, deleted at the end. A stub tool on PATH saves its arguments; no real tool starts and the real cache is untouched.
