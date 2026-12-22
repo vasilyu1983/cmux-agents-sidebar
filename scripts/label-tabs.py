@@ -117,6 +117,11 @@ SCREEN_LIVE = 12
 SCREEN_WORKING = re.compile(r"\besc to (?:interrupt|cancel)\b|\besc interrupt\b|\bctrl\+c to interrupt\b|^\s*[⠋⠙⠹⠸⠼⠴⠦⠧⠇⠏]\s*\w", re.I)
 # A dialog hint names esc as one choice ("Press enter to confirm or esc to cancel" under a Codex approval): not busy.
 SCREEN_CHOICE = re.compile(r"\benter to (?:confirm|select|submit)\b", re.I)
+# Spinner and explicit interrupt lines stay busy even if a stale menu appears above them; Antigravity shows
+# "esc to cancel" on its status bar even while waiting at an approval or question prompt.
+SCREEN_SPINNER = re.compile(r"^\s*[⠋⠙⠹⠸⠼⠴⠦⠧⠇⠏]\s*\w")
+SCREEN_INTERRUPT = re.compile(r"\besc to interrupt\b|\besc interrupt\b|\bctrl\+c to interrupt\b", re.I)
+AGY_DIALOG_HINT = re.compile(r"↑/↓\s*Navigate|\btab\s+Amend\b|\bRun this command\?", re.I)
 # OpenCode only: its task words and "esc to exit", and a pulse frame (█ ▓ ▒ ░) when no prompt hint shows. A pulse
 # char counts only as a word of its own, so the block letters of the OpenCode logo do not.
 OPENCODE_WORKING = re.compile(r"\b(?:Thinking|Generating|Building tool call|Waiting for tool response)\.\.\.|\besc to exit\b")
@@ -167,6 +172,7 @@ GIT_SECONDS = 3  # one git or lsof call of the overlap check; past it the call's
 GIT_BYTES = 1 << 20  # a git status longer than this counts as unknown, never as a cut list
 GIT_CHECKOUTS = 16  # checkouts read with git status in one pass at most
 DIRTY = {}  # checkout top folder -> (repository id, {uncommitted path relative to the top}) or None, for one pass
+DIRTY_TIMEOUTS = [0]  # git status timeouts in the current pass; stop asking only after 3 slow checkouts
 # Tools whose tab takes part in the overlap check by the folder its process runs in.
 OVERLAP_TOOLS = SCREEN_TOOLS + tuple(command for _id, command, _folder, _label in EXTRA_TOOLS)
 SILENT_SECONDS = 10 * 60  # a subagent that is not finished and wrote no line for this time is silent
@@ -184,6 +190,7 @@ CONFIG_USER = {  # tool -> (usual folder, file names); the tools of ACCOUNT_TOOL
     "grok": ("~/.grok", ("config.toml",)),
     "opencode": ("~/.config/opencode", ("opencode.json", "opencode.jsonc")),
     "gemini": ("~/.gemini", ("settings.json", "GEMINI.md")),
+    "agy": ("~/.gemini/antigravity-cli", ("settings.json",)),
 }
 CONFIG_PROJECT = ("CLAUDE.md", ".claude/settings.json", ".claude/settings.local.json", ".mcp.json", "AGENTS.md", ".codex/config.toml")
 CONFIG_DIR = re.compile(r"[A-Za-z0-9._-]{1,64}(?:/[A-Za-z0-9._-]{1,64}){0,5}")  # a folder under the home folder, plain characters only
@@ -623,16 +630,23 @@ def transcript_marks(sid, home):
 def screen_state(text, tool=""):
     """"working", "asks" or "idle" for the text of a tab that runs `tool` (a SCREEN_TOOLS name), from the fixed lines
     of the tool's interface in the last SCREEN_LIVE lines with text of its last SCREEN_LINES lines. Busy first: a busy
-    line wins over a menu and over the prompt box that the tool always shows. The text itself is not kept."""
+    line wins over a menu and over the prompt box that the tool always shows, except that an Antigravity dialog
+    shares its status bar ("esc to cancel") with working state. The text itself is not kept."""
     lines = [line for line in ANSI.sub("", text).splitlines()[-SCREEN_LINES:] if line.strip()][-SCREEN_LIVE:]
+    has_menu = any(SCREEN_MENU.match(line) for line in lines) and any(SCREEN_ALLOW.search(line) for line in lines)
+    has_agy_dialog = tool == "agy" and any(SCREEN_MENU.match(line) for line in lines) and any(AGY_DIALOG_HINT.search(line) for line in lines)
+    has_spinner = any(SCREEN_SPINNER.search(line) for line in lines)
+    hard_busy = (has_spinner
+                 or any(SCREEN_INTERRUPT.search(line) and not SCREEN_CHOICE.search(line) for line in lines)
+                 or (tool == "opencode" and any(OPENCODE_WORKING.search(line) for line in lines)))
+    if (has_menu or has_agy_dialog) and not hard_busy:
+        return "asks"
     busy = any(SCREEN_WORKING.search(line) and not SCREEN_CHOICE.search(line) for line in lines)
     if tool == "opencode" and not busy:
         busy = any(OPENCODE_WORKING.search(line) for line in lines) or (
             not any(OPENCODE_PROMPT.search(line) for line in lines) and any(OPENCODE_PULSE.search(line) for line in lines))
     if busy:
         return "working"
-    if any(SCREEN_MENU.match(line) for line in lines) and any(SCREEN_ALLOW.search(line) for line in lines):
-        return "asks"
     return "idle"
 
 
@@ -822,12 +836,12 @@ def dirty_of(top):
     and untracked; ignored files are left out. The id is the origin URL, else the shared git folder, so the worktrees
     and the clones of one repository share it. None when git fails, takes longer than GIT_SECONDS or prints more
     than GIT_BYTES (a cut list could hide an overlap), and for each checkout past GIT_CHECKOUTS in a pass. Asked once
-    per checkout and pass, so a commit clears its files in the next pass. After a timeout no other checkout is
-    asked in this pass: the key None marks it."""
+    per checkout and pass, so a commit clears its files in the next pass. After 3 timeouts no other checkout is
+    asked in this pass."""
     if top in DIRTY:
         return DIRTY[top]
     DIRTY[top] = None
-    if None in DIRTY or len(DIRTY) > GIT_CHECKOUTS:
+    if DIRTY_TIMEOUTS[0] >= 3 or len(DIRTY) > GIT_CHECKOUTS:
         return None
     # The checkout's own config must not run a command: git status would start its core.fsmonitor hook.
     git = ["git", "-c", "core.fsmonitor=false", "--no-optional-locks", "-C", top]
@@ -837,7 +851,7 @@ def dirty_of(top):
         if not repo.strip():
             _code, repo = run_bounded(git + ["rev-parse", "--path-format=absolute", "--git-common-dir"])
     except subprocess.TimeoutExpired:
-        DIRTY[None] = None
+        DIRTY_TIMEOUTS[0] += 1
         print(f"label-tabs: git in {top}: no answer in {GIT_SECONDS} s; overlaps from transcripts only", file=sys.stderr)
         return None
     except (OSError, OutputLimitExceeded) as err:
@@ -950,6 +964,9 @@ def ended_tabs(by_id, busy, past):
     except (OSError, ValueError, AttributeError) as err:
         print(f"label-tabs: cmux session records not read: {err}", file=sys.stderr)
         bound, sessions = {}, {}
+    agy_ended_ids = [kept[key][0] for key in by_id if key not in busy and key in kept
+                     and kept[key][3] == "agy" and re.fullmatch(SESSION_ID, kept[key][0])]
+    agy_ended = agy_summaries(agy_ended_ids) if agy_ended_ids else {}
     found = {}
     for key, (_ref, title, _workspace) in by_id.items():
         if key in busy:
@@ -964,6 +981,9 @@ def ended_tabs(by_id, busy, past):
         sid = sid or (str(record.get("sessionId") or "") if isinstance(record, dict) else "")
         if not re.fullmatch(SESSION_ID, sid):
             found[key] = (name, "", "", "", "", "", "")
+            continue
+        if home == "agy":
+            found[key] = (name, sid, seen_title(sid) or agy_ended.get(sid, {}).get("title", ""), folder, home, folder, "")
             continue
         saved = sessions.get(sid) if isinstance(sessions.get(sid), dict) else {}
         env = ((saved.get("launchCommand") or {}).get("environment") or {}) if isinstance(saved.get("launchCommand"), dict) else {}
@@ -1114,7 +1134,7 @@ def seen_title(sid):
 
 def clean_cache(live_ids):
     """Deletes hand-over files older than KEEP_SECONDS. Only regular files whose name is a session id, or a
-    session id with ".seen" or ".inside";
+    session id with ".seen", ".inside" or ".agy";
     a symlink is never followed; the file of a session that still runs stays."""
     folder = os.path.expanduser("~/.cache/cmux-agents")
     try:
@@ -1126,7 +1146,7 @@ def clean_cache(live_ids):
         return
     for entry in entries:
         try:
-            sid = re.sub(r"\.(seen|inside)$", "", entry.name)
+            sid = re.sub(r"\.(seen|inside|agy)$", "", entry.name)
             if (not re.fullmatch(SESSION_ID, sid) or sid in live_ids
                     or not entry.is_file(follow_symlinks=False)
                     or time.time() - entry.stat(follow_symlinks=False).st_mtime < KEEP_SECONDS):
@@ -1208,7 +1228,7 @@ def hive_agent(fields):
             agent["sa"] = int(field[7:])
         elif re.fullmatch(r"tool [a-z][a-z0-9-]{0,11}", field):
             agent["k"] = field[5:]
-        elif not field.startswith(("cold ", "waits ", "comp ", "next ", "cmd ", "ahead ", "wrong ", "prompt ", "title ", "screen ", "state ", "tool ", "tok ",
+        elif not field.startswith(("cold ", "waits ", "asked ", "steps ", "comp ", "next ", "cmd ", "ahead ", "wrong ", "prompt ", "title ", "screen ", "state ", "tool ", "tok ",
                                    "err ", "loop ", "overlap ", "with ", "silent ", "profile ", "sess ", "brief ", "last ", "dir ", "home ", "report ")) \
                 and field not in ("dup", "ended", "gone", "safe") and "m" not in agent:
             agent["m"] = field
@@ -1283,14 +1303,15 @@ def setup_inventory(folder, user=False, claude_home=None):
     memory files, and the index MEMORY.md, which every session loads, is one more file with its size. A missing file is left out; an
     unreadable one too, with one line on stderr that names the file only."""
     found, sizes, imports = {}, [], []
-    codex = user == "codex"
+    codex, agy = user == "codex", user == "agy"
     sub = "" if user else ".claude"
-    for name in ("AGENTS.md",) if codex else ("CLAUDE.md",) if user else SETUP_FILES:
+    file_names = ("GEMINI.md",) if agy else ("AGENTS.md",) if codex else ("CLAUDE.md",) if user else SETUP_FILES
+    for name in file_names:
         try:
             info = os.stat(os.path.join(folder, name))
             if os.path.isfile(os.path.join(folder, name)):
                 sizes.append([name, info.st_size])
-                more = 0 if codex else import_bytes(os.path.join(folder, name))
+                more = 0 if (codex or agy) else import_bytes(os.path.join(folder, name))
                 if more:
                     imports.append([name, more])
         except FileNotFoundError:
@@ -1314,7 +1335,7 @@ def setup_inventory(folder, user=False, claude_home=None):
         found["files"] = sizes
     if imports:
         found["imp"] = imports
-    for name in SETUP_FOLDERS:
+    for name in (("skills",) if agy else SETUP_FOLDERS):
         try:
             count = sum(not entry.startswith(".") for entry in os.listdir(
                 os.path.join(folder, sub, "prompts" if codex and name == "commands" else name)))
@@ -1325,11 +1346,14 @@ def setup_inventory(folder, user=False, claude_home=None):
             continue
         if count:
             found[name] = count
-    for key, name, part in ((("mcp", "config.toml", "mcp_servers"),) if codex else
-                            (("hooks", os.path.join(sub, "settings.json"), "hooks"),) + (() if user else (("mcp", ".mcp.json", "mcpServers"),))):
+    json_specs = ((("hooks", "hooks.json", None), ("mcp", "mcp_config.json", "mcpServers")) if agy
+                  else (("mcp", "config.toml", "mcp_servers"),) if codex
+                  else (("hooks", os.path.join(sub, "settings.json"), "hooks"),) + (() if user else (("mcp", ".mcp.json", "mcpServers"),)))
+    for key, name, part in json_specs:
         try:
             with open(os.path.join(folder, name)) as fh:
-                keys = (tomllib.loads if codex else json.loads)(fh.read(1_000_000)).get(part)
+                parsed = (tomllib.loads if codex else json.loads)(fh.read(1_000_000))
+                keys = parsed if part is None else parsed.get(part)
         except FileNotFoundError:
             continue
         except (OSError, ValueError, AttributeError) as err:
@@ -1374,6 +1398,7 @@ def write_hive(tree, live, titles, codex=None, inside=None):
                    for space, (name, selected) in spaces.items()], "a": agents,
             "u": setup_inventory(os.path.join(os.path.expanduser("~"), ".claude"), user=True),
             "uc": setup_inventory(os.path.join(os.path.expanduser("~"), ".codex"), user="codex"),
+            "ua": setup_inventory(os.path.join(os.path.expanduser("~"), ".gemini", "config"), user="agy"),
             "tabs": sorted(tabs)}
     folder = os.path.dirname(os.path.abspath(__file__))
     # The change time of the page file: an open page reloads itself when this value changes (after an install).
@@ -1514,7 +1539,7 @@ def history_step(old, rows, readings, now, runs=(), links=None, merged=()):
             "m": sorted((m for m in merges.values() if m[2] >= keep), key=lambda m: m[2])[-HISTORY_PRS:]}
 
 
-def write_history(rows, links=None, merged=()):
+def write_history(rows, links=None, merged=(), extra_runs=()):
     """Keeps history-data.js next to this script: the file that the Timeline, Limits and Rhythm views draw.
     Readable by the owner only. A failure here must never stop the tab labels."""
     folder = os.path.dirname(os.path.abspath(__file__))
@@ -1531,7 +1556,8 @@ def write_history(rows, links=None, merged=()):
     except (OSError, ValueError) as err:
         print(f"label-tabs: history not read, a new one starts: {err}", file=sys.stderr)
     try:
-        data = history_step(old, rows, LIMIT_READINGS, int(time.time()), subagent_runs([row[0] for row in rows]), links, merged)
+        runs = subagent_runs([row[0] for row in rows]) + list(extra_runs)
+        data = history_step(old, rows, LIMIT_READINGS, int(time.time()), runs, links, merged)
         handle, path = tempfile.mkstemp(dir=folder, prefix=".history-data.")  # mkstemp makes the file with mode 600
         with os.fdopen(handle, "w") as fh:
             fh.write(head + json.dumps(data, separators=(",", ":")).replace("<", "\\u003c") + tail)
@@ -2287,6 +2313,10 @@ def agy_model_label(raw):
     m = re.fullmatch(r"gemini-pro-orchestrator(?:-([a-z]+))?", s)
     if m:
         return "Orchestrator" + (f" {m.group(1)}" if m.group(1) else "")
+    m = re.fullmatch(r"gemini-([a-z]+)(?:-([a-z]+))?", s)
+    if m:
+        fam, eff = m.groups()
+        return fam.capitalize() + (f" {eff}" if eff else "")
     m = re.fullmatch(r"claude-([a-z]+)-(\d+)-(\d+)(?:-([a-z]+))?", s)
     if m:
         fam, maj, mn, eff = m.groups()
@@ -2305,8 +2335,155 @@ def agy_model_window(raw):
     return 1_000_000
 
 
+def _pb_fields(data):
+    """Single-level protobuf wire decoder returning [(field_num, wire_type, value)]; [] on truncation/bad input."""
+    if not isinstance(data, (bytes, bytearray, memoryview)):
+        return []
+    buf = bytes(data)
+    i, n = 0, len(buf)
+    out = []
+    while i < n:
+        key, shift = 0, 0
+        while i < n:
+            b = buf[i]
+            i += 1
+            key |= (b & 0x7F) << shift
+            if not (b & 0x80):
+                break
+            shift += 7
+            if shift > 63:
+                return []
+        else:
+            return []
+        num, wt = key >> 3, key & 7
+        if wt == 0:
+            val, shift = 0, 0
+            while i < n:
+                b = buf[i]
+                i += 1
+                val |= (b & 0x7F) << shift
+                if not (b & 0x80):
+                    break
+                shift += 7
+                if shift > 63:
+                    return []
+            else:
+                return []
+            out.append((num, 0, val))
+        elif wt == 1:
+            if i + 8 > n:
+                return []
+            out.append((num, 1, buf[i:i + 8]))
+            i += 8
+        elif wt == 2:
+            ln, shift = 0, 0
+            while i < n:
+                b = buf[i]
+                i += 1
+                ln |= (b & 0x7F) << shift
+                if not (b & 0x80):
+                    break
+                shift += 7
+                if shift > 63:
+                    return []
+            else:
+                return []
+            if ln < 0 or i + ln > n:
+                return []
+            out.append((num, 2, buf[i:i + ln]))
+            i += ln
+        elif wt == 5:
+            if i + 4 > n:
+                return []
+            out.append((num, 5, buf[i:i + 4]))
+            i += 4
+        else:
+            return []
+    return out
+
+
+def _pb_first(fields, num, wt=None):
+    for f_num, f_wt, val in fields:
+        if f_num == num and (wt is None or f_wt == wt):
+            return val
+    return None
+
+
+def _pb_all(fields, num, wt=None):
+    return [val for f_num, f_wt, val in fields if f_num == num and (wt is None or f_wt == wt)]
+
+
+def _agy_waiting(raw_summary):
+    """{"waits": str, "since": int} when raw_summary holds a WAITING step (field 8, status 9), else None.
+    Only reads the tool name, timestamp and safe command prefix (never full command arguments)."""
+    f8 = _pb_first(_pb_fields(raw_summary), 8, 2)
+    if not f8:
+        return None
+    step_fields = _pb_fields(_pb_first(_pb_fields(f8), 1, 2))
+    if _pb_first(step_fields, 4, 0) != 9:
+        return None
+    meta_fields = _pb_fields(_pb_first(step_fields, 5, 2))
+    tool_raw = _pb_first(_pb_fields(_pb_first(meta_fields, 4, 2)), 2, 2)
+    tool = tool_raw.decode("utf-8", "ignore") if tool_raw else ""
+    ts_raw = _pb_first(meta_fields, 32, 2) or _pb_first(meta_fields, 1, 2)
+    ts = _pb_first(_pb_fields(ts_raw), 1, 0) if ts_raw else None
+    since = int(ts) if isinstance(ts, int) and 1_000_000_000 <= ts <= 4_000_000_000 else 0
+    if tool == "run_command":
+        f56 = _pb_fields(_pb_first(step_fields, 56, 2))
+        f21 = _pb_fields(_pb_first(f56, 21, 2))
+        cmd_raw = _pb_first(f21, 2, 2)
+        cmd = cmd_raw.decode("utf-8", "ignore") if cmd_raw else ""
+        waits = f"permission: {cmd}" if re.fullmatch(r"[A-Za-z0-9._-]{1,24}", cmd) else "permission prompt"
+    elif tool == "ask_question":
+        waits = "question"
+    elif tool in ("write_file", "edit_file"):
+        waits = "file permission"
+    elif re.fullmatch(r"[A-Za-z0-9_.-]{1,24}", tool):
+        waits = f"permission: {tool}"
+    else:
+        waits = "permission prompt"
+    return {"waits": waits, "since": since}
+
+
+def _agy_pr(raw_summary):
+    """Last PR/MR number found in raw_summary field 31 URLs (e.g. '#1276'), or ''."""
+    last = ""
+    for raw in _pb_all(_pb_fields(raw_summary), 31, 2):
+        url = raw.decode("utf-8", "ignore")
+        m = re.search(r"/(?:pull|merge_requests)/([1-9]\d{0,6})(?:[/?#]|$)", url)
+        if m:
+            last = f"#{m.group(1)}"
+    return last
+
+
+def _parse_iso_epoch(text):
+    """Parses ISO/SQLite timestamp string to epoch float, or 0.0 on failure."""
+    s = str(text or "").strip()
+    if not s:
+        return 0.0
+    try:
+        dt = datetime.datetime.fromisoformat(s.replace("Z", "+00:00"))
+        if dt.tzinfo is None:
+            dt = dt.replace(tzinfo=datetime.timezone.utc)
+        return dt.timestamp()
+    except (ValueError, OverflowError):
+        return 0.0
+
+
+def _agy_unquote(val):
+    """Unwraps JSON-encoded string arg values stored by Antigravity transcripts (e.g. '\"/abs/path\"')."""
+    if isinstance(val, str) and len(val) >= 2 and val[0] == '"' and val[-1] == '"':
+        try:
+            decoded = json.loads(val)
+            if isinstance(decoded, str):
+                return decoded
+        except ValueError:
+            pass
+    return val if isinstance(val, str) else ""
+
+
 def agy_summaries(cids, root=None):
-    """cid -> {title, running, folder, modified, subs} from conversation_summaries.db (opened read-only)."""
+    """cid -> {title, running, folder, modified, subs, silent, waiting, pr} from conversation_summaries.db (read-only)."""
     cids = [c for c in set(cids) if re.fullmatch(SESSION_ID, c)]
     db = os.path.join(root or AGY_ROOT, "conversation_summaries.db")
     if not cids or not os.path.isfile(db):
@@ -2317,12 +2494,20 @@ def agy_summaries(cids, root=None):
     except sqlite3.Error as err:
         print(f"label-tabs: agy db not opened: {err}", file=sys.stderr)
         return {}
+    now = time.time()
     try:
+        cols = {row[1] for row in con.execute("PRAGMA table_info(conversation_summaries)")}
+        has_raw = "raw_summary" in cols
+        has_agent = "agent_name" in cols
+        has_mod = "last_modified_time" in cols
         marks = ",".join("?" for _ in cids)
+        select_main = ("conversation_id, title, status, not_fully_idle, workspace_uris, last_modified_time"
+                       + (", raw_summary" if has_raw else ""))
         rows = con.execute(
-            f"SELECT conversation_id, title, status, not_fully_idle, workspace_uris, last_modified_time "
-            f"FROM conversation_summaries WHERE conversation_id IN ({marks})", cids).fetchall()
-        for cid, title, status, nfi, uris, mod in rows:
+            f"SELECT {select_main} FROM conversation_summaries WHERE conversation_id IN ({marks})", cids).fetchall()
+        for row in rows:
+            cid, title, status, nfi, uris, mod = row[:6]
+            raw_summary = row[6] if has_raw else None
             folder = ""
             try:
                 parsed = json.loads(uris or "[]")
@@ -2339,20 +2524,34 @@ def agy_summaries(cids, root=None):
                 "folder": folder,
                 "modified": str(mod or ""),
                 "subs": [0, 0, []],
+                "silent": 0,
+                "waiting": _agy_waiting(raw_summary) if has_raw else None,
+                "pr": _agy_pr(raw_summary) if has_raw else "",
             }
+        select_kids = ("parent_conversation_id, status, not_fully_idle, title"
+                       + (", agent_name" if has_agent else "")
+                       + (", last_modified_time" if has_mod else ""))
         kids = con.execute(
-            f"SELECT parent_conversation_id, status, not_fully_idle, title "
-            f"FROM conversation_summaries WHERE parent_conversation_id IN ({marks})", cids).fetchall()
-        for parent, status, nfi, title in kids:
+            f"SELECT {select_kids} FROM conversation_summaries WHERE parent_conversation_id IN ({marks})", cids).fetchall()
+        for row in kids:
+            parent, status, nfi, title = row[:4]
+            idx = 4
+            agent_name = row[idx] if has_agent else ""
+            if has_agent:
+                idx += 1
+            kid_mod = row[idx] if has_mod else ""
             if parent not in found:
                 continue
             sub = found[parent]["subs"]
             sub[1] += 1
             if status == "CASCADE_RUN_STATUS_RUNNING" or bool(nfi):
                 sub[0] += 1
-                label = clean(" ".join(str(title or "").split()), 28)
+                label = clean(" ".join(str(title or agent_name or "").split()), 28)
                 if label and len(sub[2]) < 3:
                     sub[2].append(label)
+                mod_ts = _parse_iso_epoch(kid_mod)
+                if mod_ts > 0 and SILENT_SECONDS <= now - mod_ts < SILENT_MAX:
+                    found[parent]["silent"] += 1
     except sqlite3.Error as err:
         print(f"label-tabs: agy db query failed: {err}", file=sys.stderr)
     finally:
@@ -2360,60 +2559,246 @@ def agy_summaries(cids, root=None):
     return found
 
 
+def agy_subagent_runs(cids, root=None):
+    """[[parent_cid, label, start, end]] per Antigravity subagent row in conversation_summaries.db."""
+    cids = [c for c in set(cids) if re.fullmatch(SESSION_ID, str(c))]
+    base = root or AGY_ROOT
+    db = os.path.join(base, "conversation_summaries.db")
+    if not cids or not os.path.isfile(db):
+        return []
+    try:
+        con = sqlite3.connect(f"file:{urllib.parse.quote(db)}?mode=ro", uri=True, timeout=2)
+    except sqlite3.Error as err:
+        print(f"label-tabs: agy db not opened for subagents: {err}", file=sys.stderr)
+        return []
+    runs = []
+    try:
+        cols = {row[1] for row in con.execute("PRAGMA table_info(conversation_summaries)")}
+        has_agent = "agent_name" in cols
+        marks = ",".join("?" for _ in cids)
+        select_kids = ("parent_conversation_id, conversation_id, title, last_modified_time"
+                       + (", agent_name" if has_agent else ""))
+        for row in con.execute(
+            f"SELECT {select_kids} FROM conversation_summaries WHERE parent_conversation_id IN ({marks})", cids).fetchall():
+            parent, kid_cid, title, kid_mod = row[:4]
+            agent_name = row[4] if has_agent else ""
+            mod_ts = int(_parse_iso_epoch(kid_mod))
+            if mod_ts <= 0:
+                continue
+            start = mod_ts
+            tr_path = os.path.join(base, "brain", str(kid_cid), ".system_generated", "logs", "transcript.jsonl")
+            try:
+                times = os.stat(tr_path)
+                start = int(getattr(times, "st_birthtime", times.st_mtime))
+                mod_ts = max(mod_ts, int(times.st_mtime))
+            except OSError:
+                pass
+            label = clean(" ".join(str(title or agent_name or "subagent").split()), 28) or "subagent"
+            runs.append([parent, label, start, max(start, mod_ts)])
+    except sqlite3.Error as err:
+        print(f"label-tabs: agy subagent query failed: {err}", file=sys.stderr)
+    finally:
+        con.close()
+    return runs
+
+
+def _agy_format_steps(raw_steps):
+    """Formats update_steps args into 'done/total' or 'done/total: current' when incomplete, else ''."""
+    items = raw_steps
+    if isinstance(items, str):
+        try:
+            items = json.loads(items)
+        except ValueError:
+            return ""
+    if not isinstance(items, list) or not items:
+        return ""
+    total = len(items)
+    done = sum(1 for s in items if isinstance(s, dict) and s.get("status") == "done")
+    if done >= total:
+        return ""
+    cur = ""
+    for s in items:
+        if isinstance(s, dict) and s.get("status") == "in_progress":
+            cur = clean(" ".join(str(s.get("title") or "").split()), 40)
+            break
+    return f"{done}/{total}" + (f": {cur}" if cur else "")
+
+
+def _agy_state_new(real_path):
+    st = inside_new()
+    st.update({"v": 1, "p": real_path, "raw_model": "", "model": "", "tok": 0, "ctx": None,
+               "prompt": "", "next": "", "cmd": "", "comp": 0, "steps": "", "wrote": []})
+    return st
+
+
+def _agy_state_load(cache_path, real_path, size):
+    try:
+        with open(cache_path) as fh:
+            old = json.loads(fh.read(600000))
+        if not isinstance(old, dict) or old.get("v") != 1 or old.get("p") != real_path:
+            return None
+        offset = int(old["o"])
+        if offset < 0 or offset > size:
+            return None
+        st = _agy_state_new(real_path)
+        st["o"] = offset
+        for key in ("tn", "er", "ea", "lp", "hk", "hb", "hm", "comp", "tok"):
+            st[key] = int(old.get(key) or 0)
+        st["ctx"] = int(old["ctx"]) if isinstance(old.get("ctx"), int) and not isinstance(old.get("ctx"), bool) else None
+        for key in ("raw_model", "model", "prompt", "next", "cmd", "steps"):
+            st[key] = str(old.get(key) or "")
+        st["wrote"] = [str(x) for x in (old.get("wrote") or []) if isinstance(x, str)][:50]
+        st["tools"] = {str(k): int(v) for k, v in (old.get("tools") or {}).items()}
+        st["cm"] = {k: int(v) for k, v in (old.get("cm") or {}).items() if k in KINDS}
+        st["fe"] = {str(k): [int(v[0]), int(v[1])] for k, v in (old.get("fe") or {}).items()
+                    if isinstance(v, list) and len(v) == 2}
+        return st
+    except FileNotFoundError:
+        return None
+    except (OSError, ValueError, TypeError, KeyError, AttributeError, IndexError):
+        return None
+
+
+def _agy_state_save(cache_path, st):
+    st["tools"] = dict(sorted(st["tools"].items(), key=lambda item: -item[1])[:100])
+    st["fe"] = dict(sorted(st["fe"].items(), key=lambda item: -item[1][1])[:50])
+    st["wrote"] = sorted(set(st["wrote"]))[:50]
+    os.makedirs(os.path.dirname(cache_path), mode=0o700, exist_ok=True)
+    handle, temp = tempfile.mkstemp(dir=os.path.dirname(cache_path), prefix=os.path.basename(cache_path) + ".")
+    with os.fdopen(handle, "w") as fh:
+        json.dump(st, fh, separators=(",", ":"))
+    os.replace(temp, cache_path)
+
+
 def agy_transcript(cid, root=None):
-    """{model, tok, ctx, prompt, next, last_at} from the tail of an Antigravity conversation transcript.jsonl."""
-    path = os.path.join(root or AGY_ROOT, "brain", cid, ".system_generated", "logs", "transcript.jsonl")
-    info = {"model": "", "tok": 0, "ctx": None, "prompt": "", "next": "", "cmd": "", "last_at": 0.0, "wrote": set()}
+    """{model, tok, ctx, prompt, next, cmd, last_at, wrote, comp, err, loop, inside, edits, steps}
+    read incrementally from an Antigravity conversation transcript.jsonl (cached in ~/.cache/cmux-agents/<cid>.agy)."""
+    base = root or AGY_ROOT
+    path = os.path.join(base, "brain", cid, ".system_generated", "logs", "transcript.jsonl")
+    info = {"model": "", "tok": 0, "ctx": None, "prompt": "", "next": "", "cmd": "", "last_at": 0.0,
+            "wrote": set(), "comp": 0, "err": 0, "loop": 0, "inside": {}, "edits": {}, "steps": ""}
     try:
         size = os.path.getsize(path)
         info["last_at"] = os.path.getmtime(path)
-        with open(path, "rb") as fh:
-            if size > CODEX_TAIL:
-                fh.seek(size - CODEX_TAIL)
-                fh.readline()
-            raw = fh.read()
     except OSError:
         return info
-    raw_model = ""
-    for line in raw.splitlines():
-        if not line.strip():
-            continue
+    real_path = os.path.realpath(path)
+    brain_prefix = os.path.join(base, "brain") + os.sep
+    real_brain_prefix = os.path.realpath(os.path.join(base, "brain")) + os.sep
+    use_cache = bool(re.fullmatch(SESSION_ID, str(cid)))
+    cache_path = os.path.expanduser(f"~/.cache/cmux-agents/{cid}.agy") if use_cache else ""
+    st = _agy_state_load(cache_path, real_path, size) if use_cache else None
+    if st is None:
+        st = _agy_state_new(real_path)
+    if size > st["o"]:
         try:
-            rec = json.loads(line)
-        except ValueError:
-            continue
-        kind = rec.get("type")
-        if kind == "USER_INPUT":
-            text = str(rec.get("content") or "")
-            text = re.sub(r"<(?:ADDITIONAL_METADATA|USER_SETTINGS_CHANGE)>.*?</(?:ADDITIONAL_METADATA|USER_SETTINGS_CHANGE)>", "", text, flags=re.S)
-            text = re.sub(r"</?USER_REQUEST>", "", text)
-            asked = " ".join(text.split())
-            if asked and not asked.startswith("<"):
-                info["next"], info["cmd"] = "", ""
-                prompt = clean(asked, 61)
-                if len(prompt) > 60:
-                    prompt = prompt[:59].rstrip() + "…"
-                info["prompt"] = prompt
-        elif kind == "PLANNER_RESPONSE":
-            # The files it wrote, for the lead of a packet: only the path of a write_file or edit_file call.
-            for call in rec.get("tool_calls") if isinstance(rec.get("tool_calls"), list) else ():
-                path = (call.get("args") or {}).get("Path") if isinstance(call, dict) and isinstance(call.get("args"), dict) else None
-                if isinstance(path, str) and call.get("name") in ("write_file", "edit_file") and PACKET_PATH.fullmatch(path):
-                    info["wrote"].add(path)
-            if rec.get("model"):
-                raw_model = str(rec["model"])
-                info["model"] = agy_model_label(raw_model)
-            inp = rec.get("input_tokens")
-            cached = rec.get("cache_read_tokens") or 0
-            if isinstance(inp, int) and not isinstance(inp, bool) and inp > 0:
-                used = inp + (cached if isinstance(cached, int) and not isinstance(cached, bool) else 0)
-                if 0 < used < 10_000_000:
-                    info["tok"] = used
-                    win = agy_model_window(raw_model)
-                    info["ctx"] = min(100, round(used * 100 / win))
-            text = rec.get("content")
-            if isinstance(text, str) and text.strip():
-                info["next"], info["cmd"] = next_step(text)
+            with open(path, "rb") as fh:
+                fh.seek(st["o"])
+                raw = fh.read()
+        except OSError:
+            return info
+        end_nl = raw.rfind(b"\n")
+        if end_nl >= 0:
+            raw = raw[:end_nl + 1]
+            now = time.time() if st["o"] else 0
+            wrote_set = set(st["wrote"])
+            parts = st["cm"]
+            for line in raw.splitlines():
+                if not line.strip():
+                    continue
+                try:
+                    rec = json.loads(line)
+                except ValueError:
+                    continue
+                if not isinstance(rec, dict):
+                    continue
+                kind = rec.get("type")
+                if kind == "CHECKPOINT":
+                    st["comp"] += 1
+                    st["cm"] = {}
+                    parts = st["cm"]
+                elif kind == "ERROR_MESSAGE":
+                    st["ea"] += 1
+                elif kind == "SYSTEM_MESSAGE":
+                    parts["attachments"] = parts.get("attachments", 0) + len(str(rec.get("content") or ""))
+                elif kind == "USER_INPUT":
+                    text = str(rec.get("content") or "")
+                    text = re.sub(r"<(?:ADDITIONAL_METADATA|USER_SETTINGS_CHANGE)>.*?</(?:ADDITIONAL_METADATA|USER_SETTINGS_CHANGE)>", "", text, flags=re.S)
+                    text = re.sub(r"</?USER_REQUEST>", "", text)
+                    asked = " ".join(text.split())
+                    if asked and not asked.startswith("<"):
+                        st["next"], st["cmd"] = "", ""
+                        prompt = clean(asked, 61)
+                        if len(prompt) > 60:
+                            prompt = prompt[:59].rstrip() + "…"
+                        st["prompt"] = prompt
+                        parts["your messages"] = parts.get("your messages", 0) + len(asked)
+                elif kind == "GENERIC":
+                    parts["tool results"] = parts.get("tool results", 0) + len(str(rec.get("content") or ""))
+                    failed = (rec.get("status") == "ERROR" or bool(rec.get("error"))
+                              or (rec.get("exit_code") not in (None, 0)))
+                    st["er"] += failed
+                    st["lp"] = st["lp"] + 1 if failed else 0
+                elif kind == "PLANNER_RESPONSE":
+                    thinking = rec.get("thinking")
+                    if isinstance(thinking, str) and thinking:
+                        parts["thinking"] = parts.get("thinking", 0) + len(thinking)
+                    for call in rec.get("tool_calls") if isinstance(rec.get("tool_calls"), list) else ():
+                        if not isinstance(call, dict) or not isinstance(call.get("name"), str):
+                            continue
+                        cname = call["name"]
+                        label = tool_label(cname)
+                        st["tools"][label] = st["tools"].get(label, 0) + 1
+                        st["tn"] += 1
+                        args = call.get("args") if isinstance(call.get("args"), dict) else {}
+                        if cname in ("write_file", "edit_file"):
+                            fpath = _agy_unquote(args.get("Path"))
+                            if fpath and PACKET_PATH.fullmatch(fpath):
+                                wrote_set.add(fpath)
+                            if (fpath.startswith("/") and len(fpath) < 1000
+                                    and not fpath.startswith(brain_prefix)
+                                    and not os.path.realpath(fpath).startswith(real_brain_prefix)):
+                                at = int(_parse_iso_epoch(rec.get("created_at"))) or int(now)
+                                st["fe"][fpath] = [st["fe"].get(fpath, [0, 0])[0] + 1, at]
+                        elif cname == "update_steps":
+                            st["steps"] = _agy_format_steps(args.get("steps"))
+                    if rec.get("model"):
+                        st["raw_model"] = str(rec["model"])
+                        st["model"] = agy_model_label(st["raw_model"])
+                    inp = rec.get("input_tokens")
+                    cached = rec.get("cache_read_tokens") or 0
+                    if isinstance(inp, int) and not isinstance(inp, bool) and inp > 0:
+                        used = inp + (cached if isinstance(cached, int) and not isinstance(cached, bool) else 0)
+                        if 0 < used < 10_000_000:
+                            st["tok"] = used
+                            win = agy_model_window(st["raw_model"])
+                            st["ctx"] = min(100, round(used * 100 / win))
+                    text = rec.get("content")
+                    if isinstance(text, str) and text.strip():
+                        parts["replies"] = parts.get("replies", 0) + len(text)
+                        st["next"], st["cmd"] = next_step(text)
+            st["wrote"] = list(wrote_set)
+            st["o"] += len(raw)
+            if use_cache:
+                try:
+                    _agy_state_save(cache_path, st)
+                except OSError as err:
+                    print(f"label-tabs: agy cache for {cid}: {err}", file=sys.stderr)
+    info.update({
+        "model": st["model"],
+        "tok": st["tok"],
+        "ctx": st["ctx"],
+        "prompt": st["prompt"],
+        "next": st["next"],
+        "cmd": st["cmd"],
+        "wrote": set(st["wrote"]),
+        "comp": st["comp"],
+        "err": st["er"] + st["ea"],
+        "loop": st["lp"],
+        "inside": inside_summary(st),
+        "edits": {p: at for p, (_cnt, at) in st["fe"].items()},
+        "steps": st["steps"],
+    })
     return info
 
 
@@ -2423,7 +2808,7 @@ def agy_slug(folder, cid):
     return f"{base or 'agy'}-{cid[:2].lower()}"
 
 
-def agy_marks(agy_pids, by_id, states, claude_keys, root=None):
+def agy_marks(agy_pids, by_id, states, claude_keys, root=None, prs=None):
     """Collects live Antigravity CLI sessions bound by presence/<cid>.lock.
     Returns list of (key, cid, name, waits, stalled, fields, status, since, folder, title)."""
     candidates = {key: pid for key, pid in agy_pids.items() if key not in claude_keys and key in by_id and by_id[key][2]}
@@ -2434,17 +2819,25 @@ def agy_marks(agy_pids, by_id, states, claude_keys, root=None):
     if not bound:
         return []
     summaries = agy_summaries(bound.values(), root)
+    prs = prs if prs is not None else open_prs()
     now = time.time()
     out = []
     for key, cid in sorted(bound.items()):
         info = summaries.get(cid, {})
         tr = agy_transcript(cid, root)
         AGY_WRITES[cid] = (tr["wrote"], tr["last_at"])
+        if tr["inside"]:
+            INSIDE[cid] = tr["inside"]
+        EDITS[cid] = tr["edits"]
         folder = info.get("folder") or ""
         title = info.get("title") or ""
         name = agy_slug(folder, cid)
         screen = states.get(key)
-        if screen == "asks":
+        waiting = info.get("waiting")
+        asked_at = 0
+        if waiting:
+            status, waits, asked_at = "needs_input", waiting["waits"], waiting["since"]
+        elif screen == "asks":
             status, waits = "needs_input", "permission prompt"
         elif info.get("running") or screen == "working":
             status, waits = "working", ""
@@ -2464,10 +2857,28 @@ def agy_marks(agy_pids, by_id, states, claude_keys, root=None):
         sub_run, sub_total, sub_names = info.get("subs", [0, 0, []])
         if sub_total > 0:
             fields.append(f"sub {sub_run}/{sub_total}" + (f": {'; '.join(sub_names)}" if sub_names else ""))
+        silent = info.get("silent", 0)
+        if silent > 0:
+            fields.append(f"silent {silent}")
+        if tr["comp"] > 0:
+            fields.append(f"comp {tr['comp']}")
+        if tr["err"] > 0:
+            fields.append(f"err {tr['err']}")
+        if tr["loop"] >= LOOP_RUN:
+            fields.append(f"loop {tr['loop']}")
+        pr_label = ""
         if folder and os.path.isdir(folder):
-            _branch, ahead = git_marks(folder)
+            branch, ahead = git_marks(folder)
             if ahead > 0:
                 fields.append(f"ahead {ahead}")
+            if branch and branch in prs:
+                pr_label = prs[branch]
+        if not pr_label and info.get("pr"):
+            pr_label = info["pr"]
+        if pr_label:
+            fields.append(f"pr {pr_label}")
+        if tr["steps"]:
+            fields.append(f"steps {tr['steps']}")
         if tr["next"]:
             fields.append(f"next {tr['next']}")
         if tr["cmd"]:
@@ -2478,8 +2889,10 @@ def agy_marks(agy_pids, by_id, states, claude_keys, root=None):
             fields.append(f"title {title}")
         if waits:
             fields.append(f"waits {waits}")
+        if status == "needs_input" and asked_at > 0:
+            fields.append(f"asked {asked_at}")
         fields.append(f"sess {cid}")
-        out.append((key, cid, name, waits, stalled, fields, status, last_at or now, folder, title))
+        out.append((key, cid, name, waits, stalled, fields, status, asked_at or last_at or now, folder, title))
     return out
 
 
@@ -2528,7 +2941,7 @@ def all_limits():
     agy = agy_limits()
     if agy:
         found += agy
-    elif os.path.isdir(os.path.expanduser("~/.antigravity")):
+    elif os.path.isdir(AGY_ROOT) or os.path.isdir(os.path.expanduser("~/.antigravity")):
         found.append("agy,,,,0")
     return [item for item in found if item]
 
@@ -2676,6 +3089,8 @@ def main():
     tree = json.loads(tree.stdout)
     surfaces(tree, by_id)
 
+    DIRTY.clear()
+    DIRTY_TIMEOUTS[0] = 0
     read_accounts()
     names = claude_names()
     live = []  # (surface id, name, waits, stalled, fields, hive status, status time) per Claude Code session in a tab
@@ -2742,14 +3157,11 @@ def main():
             labels[key] = f"[{name} !]" if waits else f"[{name} ?]" if stalled else f"[{name}]"
             if waits and key in by_id:
                 waiting.setdefault(by_id[key][2], []).append(f"{name} {waits}")
-    if "--next-waiting" in sys.argv[1:]:
-        tabs, _spaces = hive_places(tree)
-        asked = sorted((since, key) for key, _n, waits, _s, _m, _st, since in live if waits and key in tabs)
-        if asked:
-            print(tabs[asked[0][1]][0], asked[0][1])
-        return
     # A tab with a Claude Code session has the session's state; a tab outside a workspace has no description.
-    states = screen_marks({key: tool for key, tool in screen_keys.items() if key not in labels and key in by_id and by_id[key][2]}, by_id)
+    next_only = "--next-waiting" in sys.argv[1:]
+    screen_targets = {key: tool for key, tool in screen_keys.items()
+                      if key not in labels and key in by_id and by_id[key][2] and (not next_only or key in agy_pids)}
+    states = screen_marks(screen_targets, by_id)
     agy_live = agy_marks(agy_pids, by_id, states, set(labels))
     agy_keys = set()
     for key, cid, name, waits, stalled, fields, status, since, folder, title in agy_live:
@@ -2766,15 +3178,40 @@ def main():
         labels[key] = f"[{name} !]" if waits else f"[{name} ?]" if stalled else f"[{name}]"
         if waits:
             waiting.setdefault(by_id[key][2], []).append(f"{name} {waits}")
+    if next_only:
+        tabs, _spaces = hive_places(tree)
+        asked = sorted((since, key) for key, _n, waits, _s, _m, _st, since in live if waits and key in tabs)
+        if asked:
+            print(tabs[asked[0][1]][0], asked[0][1])
+        return
+    # Cross-tool duplicate-branch detection (Claude + Antigravity sharing a folder and non-shared branch).
+    branch_groups = {}
+    for pid, (_name, *_rest, sid) in names.items():
+        cwd = FOLDERS.get(sid, "")
+        if cwd and os.path.isdir(cwd) and pid in part_fields:
+            branch, _ahead = git_marks(cwd)
+            if branch and branch not in SHARED_BRANCHES:
+                branch_groups.setdefault((cwd, branch), []).append(part_fields[pid])
+    for key, _cid, _name, *_rest, folder, _title in agy_live:
+        if folder and os.path.isdir(folder) and key in part_fields:
+            branch, _ahead = git_marks(folder)
+            if branch and branch not in SHARED_BRANCHES:
+                branch_groups.setdefault((folder, branch), []).append(part_fields[key])
+    for group in branch_groups.values():
+        if len(group) > 1:
+            for fields in group:
+                if "dup" not in fields:
+                    fields.append("dup")
     codex = codex_marks(codex_tabs, set(labels))
     # Overlaps of every live Claude Code session (also outside a tab), Antigravity session and other tool tab, by the
-    # folders each one works in: a Claude Code session also by the folders of the files it edited lately.
+    # folders each one works in: Claude Code and Antigravity sessions also by the folders of files edited lately.
     now = time.time()
     people = {pid: (name, sid, [FOLDERS.get(sid, "")] + [os.path.dirname(path) for path, at in EDITS.get(sid, {}).items()
                                                         if at >= now - OVERLAP_SECONDS])
               for pid, (name, *_rest, sid) in names.items()}
     for key, cid, name, *_rest, folder, _title in agy_live:
-        people[key] = (name, cid, [folder])
+        people[key] = (name, cid, [folder] + [os.path.dirname(path) for path, at in EDITS.get(cid, {}).items()
+                                              if at >= now - OVERLAP_SECONDS])
     tool_tabs = {key: tool_pid for key, tool_pid in tool_tabs.items() if key not in labels and key in by_id}
     cwds = proc_cwds({pid for _tool, pid in tool_tabs.values()})
     for key, (tool, pid) in tool_tabs.items():
@@ -2835,8 +3272,22 @@ def main():
         pr = re.match(r"#(\d{1,7})\b", agent.get("p", ""))  # the PR chip: "#644 needs grant"
         if pr:
             links[sid] = int(pr.group(1))
-    write_history(rows, links, merged_prs())
-    clean_cache({sid for *_rest, sid in names.values()})
+    write_history(rows, links, merged_prs(), agy_subagent_runs([cid for _k, cid, *_r in agy_live]))
+    active_poll = (any(st in ("working", "needs_input") for *_r, st, _s, _f, _t in agy_live)
+                   or any(st in ("working", "asks") for key, st in states.items() if key not in agy_keys))
+    marker = os.path.expanduser("~/.cache/cmux-agents/active-poll")
+    try:
+        if active_poll:
+            os.makedirs(os.path.dirname(marker), mode=0o700, exist_ok=True)
+            with open(os.open(marker, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600), "w"):
+                pass
+        else:
+            os.unlink(marker)
+    except FileNotFoundError:
+        pass
+    except OSError as err:
+        print(f"label-tabs: active-poll marker: {err}", file=sys.stderr)
+    clean_cache({sid for *_rest, sid in names.values()} | {cid for _k, cid, *_r in agy_live})
 
 
 if __name__ == "__main__":

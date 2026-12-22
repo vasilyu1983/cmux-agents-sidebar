@@ -1490,6 +1490,49 @@ check("Antigravity watcher state overrides stale cmux working status, shows titl
   ctx.__setData("workspaces", JSON.stringify(workspaces));
 });
 
+check("Antigravity approval highlight, wait timer, Details, counts, resume note, search, steps, and Open Config", () => {
+  const SID = "aaaaaaaa-1111-4111-8111-111111111111";
+  const ASKED = EPOCH - 300;
+  ctx.__setData("workspaces", JSON.stringify([{
+    id: "ws-agy", title: "app", directory: "/Users/test/Projects/app", color: "#336699", selected: true, unread: 0,
+    description: ["~/Projects/app", "@home: " + HOME, "@cfg: agy,,.gemini/antigravity-cli,settings.json",
+      B(1) + ": Helium xhigh · state needs_input · tool agy · asked " + ASKED + " · waits permission: glab · steps 2/5: Patch extractor · prompt a · title Deploy Helper · sess " + SID,
+      B(2) + ": Neon 4 high · state working · tool agy · steps 1/3: Write tests · prompt unique-agy-query · title Build Runner · sess " + SID.replace(/1/g, "2")].join(" | "),
+    tabs: [tab(1, "[app-aa] agy", { id: B(1) }), tab(2, "[app-bb] agy", { id: B(2) })],
+    agents: [agent("antigravity", B(1), "working", "antigravity"), agent("antigravity", B(2), "working", "antigravity")], prs: [],
+  }]));
+  let texts = withText(() => true).map((n) => n.props.text);
+  must(texts.includes("NEEDS YOU") && texts.includes("asked · permission: glab"), "waiting agy missing from NEEDS YOU: " + texts.join(" | "));
+  must(texts.some((t) => /waiting 5m .*allow or deny in its tab/.test(t)), "wait timer missing or wrong: " + texts.join(" | "));
+  must(texts.includes("1 need you") && texts.includes("1 working"), "head counts did not reflect agy state needs_input: " + texts.join(" | "));
+  must(texts.includes("1/3 · Write tests"), "active steps not shown on working agy row: " + texts.join(" | "));
+  must(texts.includes("Antigravity · settings.json"), "Open Config missing Antigravity settings.json");
+  must(!texts.some((t) => /cannot resume/.test(t)), "Close Tab falsely warned cannot resume for agy: " + texts.filter((t) => /cannot resume/.test(t)).join(" | "));
+  for (const m of withText((t) => t === "›")) tap(m);
+  const details = textOf();
+  mustContain(details, "Needs input for 5m");
+  mustContain(details, "2/5 · Patch extractor");
+  // Search matches agy prompt and title keyed by tab id.
+  const search = reachable().find((n) => n.type === "textfield" && n.props.placeholder === "Search agents");
+  ctx.__dispatch(search.id, "edit", JSON.stringify({ text: "unique-agy-query" }));
+  texts = withText(() => true).map((n) => n.props.text);
+  must(texts.includes("Build Runner") && !texts.includes("Deploy Helper"), "search failed to match agy prompt: " + texts.join(" | "));
+  ctx.__dispatch(search.id, "edit", JSON.stringify({ text: "Deploy Helper" }));
+  texts = withText(() => true).map((n) => n.props.text);
+  must(texts.includes("Deploy Helper") && !texts.includes("Build Runner"), "search failed to match agy title: " + texts.join(" | "));
+  ctx.__dispatch(search.id, "edit", JSON.stringify({ text: "" }));
+  // Malformed steps/asked never show as model.
+  ctx.__setData("workspaces", JSON.stringify([{
+    id: "ws-agy-bad", title: "app", directory: "/Users/test/Projects/app", color: "#336699", selected: true, unread: 0,
+    description: ["~/Projects/app", "@home: " + HOME, B(1) + ": state idle · tool agy · asked nope · steps 9/2: bad · title Bad Fields"].join(" | "),
+    tabs: [tab(1, "[app-cc] agy", { id: B(1) })],
+    agents: [agent("antigravity", B(1), "idle", "antigravity")], prs: [],
+  }]));
+  texts = withText(() => true).map((n) => n.props.text);
+  must(!texts.includes("asked") && !texts.includes("steps"), "malformed asked/steps leaked as model: " + texts.join(" | "));
+  ctx.__setData("workspaces", JSON.stringify(workspaces));
+});
+
 // READY TO LAUNCH is hidden: a packet makes no card and no block, in Sessions and in By state.
 check("a packet makes no READY TO LAUNCH block or card", () => {
   const P = "/private/tmp/claude/session-prompts-demo.md", H = "0123456789abcdef";

@@ -141,7 +141,7 @@ function tidy(raw) {
   if (!raw || typeof raw !== "object" || !Array.isArray(raw.ws)) return null;
   return {
     t: Number.isFinite(raw.t) ? raw.t : 0,
-    v: text(raw.v, 12), sel: text(raw.sel, 60), u: tidyInv(raw.u), uc: tidyInv(raw.uc),
+    v: text(raw.v, 12), sel: text(raw.sel, 60), u: tidyInv(raw.u), uc: tidyInv(raw.uc), ua: tidyInv(raw.ua),
     ws: raw.ws.slice(0, 200).filter((w) => w && typeof w === "object").map((w) => ({
       n: text(w.n, 120), c: text(w.c, 9), w: ident(w.w), f: w.f === true, inv: tidyInv(w.inv),
       a: (Array.isArray(w.a) ? w.a : []).slice(0, 300).map(tidyAgent).filter(Boolean),
@@ -167,6 +167,7 @@ function merge(pic, raw) {
   const tabs = new Set(raw.tabs.map(ident).filter(Boolean));
   pic.u = live.u;
   pic.uc = live.uc;
+  pic.ua = live.ua;
   const agents = raw.a.slice(0, 300).map(tidyAgent).filter((a) => a && a.i && a.w);
   for (const lw of live.ws) {
     if (!lw.w) continue;
@@ -1201,22 +1202,22 @@ function drawInside(svg) {
   const urgent = (a) => (a.lp >= 5 ? 4 : 0) + (a.fo.length ? 2 : 0) + (a.er + a.ea ? 1 : 0);
   const rows = agents().filter(hasInside).sort((p, q) => urgent(q) - urgent(p) || calls(q) - calls(p));
   if (rows.length === 0) {
-    empty(svg, ["Nothing inside the sessions known yet.", "The watcher fills this view after the next reply of a Claude Code session.", ...onlyOthers(["Claude Code", "Codex"])]);
-    return "Inside: no data." + coverage(["Claude Code", "Codex"]);
+    empty(svg, ["Nothing inside the sessions known yet.", "The watcher fills this view after the next reply of a Claude Code or Antigravity session.", ...onlyOthers(["Claude Code", "Codex", "Antigravity"])]);
+    return "Inside: no data." + coverage(["Claude Code", "Codex", "Antigravity"]);
   }
   const W = pageWidth(), overlaps = new Set(rows.flatMap((a) => a.fo.map((f) => a.wn + "\n" + f[0]))).size;
-  // Codex cards carry no failure data, so the failed share is of the Claude Code calls.
+  // Codex cards carry no failure data, so the failed share is of the tracked calls (Claude Code and Antigravity).
   const mine = rows.filter((a) => toolOf(a.k) !== "Codex").reduce((s, a) => s + calls(a), 0);
   const failed = rows.reduce((s, a) => s + a.er, 0), all = rows.reduce((s, a) => s + calls(a), 0), silent = rows.reduce((s, a) => s + a.sa, 0);
   // Failed calls are normal in a long session (a test that fails, a file that is not there): red only for a run of 5.
-  let y = tiles(svg, [[String(all), "tool calls, open sessions", ""], [String(failed), "failed tool calls" + (mine ? ", " + Math.round(failed * 100 / mine) + "% of Claude Code calls" : ""), rows.some((a) => a.lp >= 5) ? BAD : ""],
+  let y = tiles(svg, [[String(all), "tool calls, open sessions", ""], [String(failed), "failed tool calls" + (mine ? ", " + Math.round(failed * 100 / mine) + "% of tracked calls" : ""), rows.some((a) => a.lp >= 5) ? BAD : ""],
     [String(overlaps), overlaps === 1 ? "file edited by two sessions" : "files edited by two sessions", ""], [String(silent), "silent subagents", ""]]);
   y = grid(svg, y, W, rows, insideCard);
   size(svg, W, y + 6);
   legendItems = [["var(--tool)", "tool calls (and other)", "bar"], ["var(--tool-ext)", "MCP servers and skills", "bar"], ["var(--cm)", "share of the context, by kind", "bar"],
     [WARN, "a file that another session also edited"], [BAD, "5 or more failed tool calls in a row"]];
   return "What each open session does inside: the sessions to look at first come first. The context parts are an estimate. A Codex card has tool calls only. Click a card to go to its tab."
-    + coverage(["Claude Code", "Codex"]);
+    + coverage(["Claude Code", "Codex", "Antigravity"]);
 }
 
 // ---- Rhythm: when the agents worked, by hour and day ----
@@ -1378,7 +1379,8 @@ function drawSetup(svg) {
   const noneLine = "no setup files found: " + none.join(", ");
   // The user folder of Claude Code: every session loads it, in every workspace. Its card comes first.
   const user = [...(found({ inv: pic.u }) ? [{ n: "Every workspace · user folder", inv: pic.u }] : []),
-    ...(found({ inv: pic.uc }) ? [{ n: "Every Codex session · Codex folder", inv: pic.uc }] : [])];
+    ...(found({ inv: pic.uc }) ? [{ n: "Every Codex session · Codex folder", inv: pic.uc }] : []),
+    ...(found({ inv: pic.ua }) ? [{ n: "Every Antigravity session · config folder", inv: pic.ua }] : [])];
   // The skills that the open sessions called, against the skills that the user folder holds.
   const called = new Set(agents().flatMap((a) => a.sk)).size;
   if (have.length + user.length === 0) {

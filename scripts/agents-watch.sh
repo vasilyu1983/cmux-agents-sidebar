@@ -35,12 +35,18 @@ if [ "${1:-}" = "--loop" ]; then
       sleep 60
       continue
     fi
+    timeout=300
+    pause=3
+    if [ -f "$cache/active-poll" ]; then
+      timeout=5
+      pause=1
+    fi
     start=$SECONDS
-    # Exit 0: a matching event came. Exit 1 after 300 seconds: none came. An error at once: wait, so a lost socket
+    # Exit 0: a matching event came. Exit 1 after timeout: none came. An error at once: wait, so a lost socket
     # does not turn the loop into a fast one.
-    cmux events --after "$seq" --limit 1 --timeout 300 --no-ack --no-heartbeat "${events[@]}" >/dev/null 2>&1 \
-      || [ $((SECONDS - start)) -ge 290 ] || sleep 30
-    sleep 3
+    cmux events --after "$seq" --limit 1 --timeout "$timeout" --no-ack --no-heartbeat "${events[@]}" >/dev/null 2>&1 \
+      || [ $((SECONDS - start)) -ge $((timeout > 10 ? timeout - 10 : timeout - 2)) ] || sleep 30
+    sleep "$pause"
   done
 fi
 umask 077
