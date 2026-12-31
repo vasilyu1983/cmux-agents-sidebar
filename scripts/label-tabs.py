@@ -26,6 +26,7 @@ With ~/.config/cmux/agents-tools you add a start-menu tool of your own (format: 
 With --next-waiting it changes nothing: it prints "<workspace id> <tab id>" of the session that has waited
 for the owner the longest, or nothing when no session waits.
 """
+import contextlib
 import datetime
 import glob
 import hashlib
@@ -148,6 +149,12 @@ PACKET_LEADS = {}  # packet path -> (the name of the live session that wrote it,
 # A file changed more than this after the call reads "from unknown": the lead may not have written that text.
 LEAD_SLACK_SECONDS = 60
 LAUNCHES_FILE = os.path.expanduser("~/.cache/cmux-agents/launches")
+# AACC, a board that starts workers (a program of its own): its database, which this script only reads.
+AACC_DB = os.path.expanduser("~/.local/share/piano/piano.db")
+# An AACC lead waits for its workers with this command, in the lead's own tab. It names the lead's card.
+AACC_WAIT = re.compile(r" -m aacc wait --lead ([0-9a-f]{12}) ")
+AACC_QUEUE = []  # the "@aacc" items: the workers that wait for your Start on the board
+AACC_LEADS = {}  # (packet path, block number, prompt hash) -> the name of the session that leads this AACC worker
 REPORTS_FILE = os.path.expanduser("~/.cache/cmux-agents/reports")  # report-send.sh: worker tab, status word, reply id, time
 REPORT_WORDS = ("pasted", "copied", "unsafe-hidden", "unsafe-tag", "unsafe-long", "nolead", "unconfirmed")
 # A worker's report: a reply that starts with "Done", "Not done" or "Blocked" (after markup such as "**") and has a
@@ -1899,6 +1906,8 @@ def general_marks():
     packets = packets_part()
     if packets:
         found.append(packets)
+    if AACC_QUEUE:
+        found.append("@aacc: " + ";".join(AACC_QUEUE))
     if ACCOUNTS and DEFAULT_ACCOUNT:
         found.append("@primary: " + DEFAULT_ACCOUNT[0])
     if TAB_ACCOUNTS:
@@ -1928,6 +1937,51 @@ def leads_refresh(names, agy_live):
     PACKET_LEADS.update(packet_leads(names, agy_live))
     for path in [path for path in PACKET_LEADS if not os.path.lexists(path)]:
         del PACKET_LEADS[path]
+
+
+def plain_title(text, limit=48):
+    """The text with letters, digits and plain marks only: no " | ", ";", "=" or "·" that would split the description."""
+    return " ".join(re.sub(r"[^A-Za-z0-9 .,:()/'-]", " ", str(text)).split())[:limit]
+
+
+def aacc_refresh(waits, tab_names):
+    """Reads the board of AACC, read-only. AACC_QUEUE gets one "<card id>=<tool>=<epoch>=<project>=<title>" per worker that
+    waits for your Start (not one that the board starts by itself), at most 12. AACC_LEADS gets the lead of each worker,
+    since AACC writes the packet itself and no session's Write names it. The lead is the session in the tab where the
+    lead's wait command ran (waits: lead card id -> tab id; the name stays in the cache when the command ends), else the
+    one in the tab where the board launched the lead. No database, no items. tab_names: tab id -> session name."""
+    AACC_QUEUE.clear()
+    AACC_LEADS.clear()
+    if not os.path.isfile(AACC_DB):
+        return
+    try:
+        with contextlib.closing(sqlite3.connect(f"file:{urllib.parse.quote(AACC_DB)}?mode=ro", uri=True, timeout=2)) as con:
+            queued = con.execute(
+                "SELECT c.id, c.tool, coalesce(strftime('%s', c.updated_at), 0), p.name, c.title"
+                " FROM cards c JOIN projects p ON p.id = c.project_id"
+                " WHERE c.role = 'worker' AND c.column_state = 'workers' AND c.live_status = 'queued'"
+                # The newest grant of the lead decides: with "start_workers" the board starts its workers without you.
+                " AND coalesce((SELECT d.allowed_classes_json FROM delegation_rules d WHERE d.project_id = c.project_id"
+                " AND d.lead_session_id = c.parent_card_id ORDER BY d.created_at DESC, d.rowid DESC LIMIT 1), '')"
+                " NOT LIKE '%\"start_workers\"%' ORDER BY c.updated_at LIMIT 12").fetchall()
+            workers = con.execute(
+                "SELECT w.packet_path, w.block_n, w.hash16, l.id, l.packet_path, l.block_n FROM cards w"
+                " JOIN cards l ON l.id = w.parent_card_id WHERE w.role = 'worker' ORDER BY w.updated_at DESC LIMIT 200").fetchall()
+    except sqlite3.Error as err:
+        print(f"label-tabs: AACC database not read: {err}", file=sys.stderr)
+        return
+    for card, tool, at, project, title in queued:
+        if re.fullmatch(r"[0-9a-f]{12}", card) and re.fullmatch(r"[a-z]{1,12}", tool):
+            AACC_QUEUE.append(f"{card}={tool}={at}={plain_title(project, 24)}={plain_title(title)}")
+    kept = cache_load().setdefault("aacc", {})
+    kept.update({lead: tab_names[tab] for lead, tab in waits.items() if tab in tab_names})
+    for lead in set(kept) - {row[3] for row in workers}:
+        del kept[lead]
+    launched = launches_read(time.time())
+    for path, number, digest, lead, lead_path, lead_number in workers:
+        name = kept.get(lead) or tab_names.get(launched.get((lead_path, str(lead_number))), "")
+        if re.fullmatch(r"[A-Za-z0-9._-]{1,24}", name):
+            AACC_LEADS[(path, str(number), digest)] = name
 
 
 def packet_hash(data, number):
@@ -1977,7 +2031,9 @@ def packets_part(now=None):
     """"@packets: <path>=<n>=<lead>=<tab>=<hash>=<title>;..." for the READY TO LAUNCH block of the panel: one item per
     "## Session <n>: <title>" block of each packet changed in the last 24 hours, a regular file of yours (not a link).
     Only the path, the number, the lead's name, the tab of its launch, the prompt's hash (packet_hash) and a cleaned
-    title leave the file; never the prompt text. The lead's name only when the file did not change after its write. At most 6 packets and 24 items, so the description stays short."""
+    title leave the file; never the prompt text. The lead's name only when the file did not change after its write, or
+    when AACC has the lead on its board for this same text (AACC_LEADS). Started packets come first, since a worker's row
+    finds its lead here, then the 6 newest others; at most 24 items, so the description stays short."""
     now = now or time.time()
     # /tmp is shared: a packet counts only in a folder of yours that no one else can write.
     try:
@@ -1987,8 +2043,10 @@ def packets_part(now=None):
     if not stat.S_ISDIR(folder.st_mode) or folder.st_uid != os.getuid() or folder.st_mode & 0o022:
         return ""
     launched = launches_read(now)
+    started = {path for path, _number in launched}
+    newest = sorted(glob.glob("/private/tmp/claude/session-prompts-*.md"), key=lambda p: -os.path.getmtime(p) if os.path.exists(p) else 0)
     found = []
-    for path in sorted(glob.glob("/private/tmp/claude/session-prompts-*.md"), key=lambda p: -os.path.getmtime(p) if os.path.exists(p) else 0)[:6]:
+    for path in [p for p in newest if p in started][:24] + [p for p in newest if p not in started][:6]:
         try:
             info = os.lstat(path)
             if (not PACKET_PATH.fullmatch(path) or not stat.S_ISREG(info.st_mode) or info.st_uid != os.getuid()
@@ -2001,12 +2059,11 @@ def packets_part(now=None):
             print(f"label-tabs: packet {path} not read: {err}", file=sys.stderr)
             continue
         for match in re.finditer(r"^## Session (\d{1,3}):(.*)$", text, re.M):
-            # A title keeps letters, digits and plain marks: no " | ", ";", "=" or "·" that would split the description.
-            title = " ".join(re.sub(r"[^A-Za-z0-9 .,:()/'-]", " ", match.group(2)).split())[:48]
             number = match.group(1)  # as written: agent-run.sh looks for "## Session <n>:" with these digits
+            digest = packet_hash(data, number)
             name, at = PACKET_LEADS.get(path, ("", 0))
-            lead = name if info.st_mtime <= at + LEAD_SLACK_SECONDS else ""
-            found.append(f"{path}={number}={lead}={launched.get((path, number), '')}={packet_hash(data, number)}={title}")
+            lead = name if info.st_mtime <= at + LEAD_SLACK_SECONDS else AACC_LEADS.get((path, number, digest), "")
+            found.append(f"{path}={number}={lead}={launched.get((path, number), '')}={digest}={plain_title(match.group(2))}")
     return "@packets: " + ";".join(found[:24]) if found else ""
 
 
@@ -3007,7 +3064,7 @@ def set_models(tree, models, strip):
         # gets fresh general parts, and keeps its other "@" parts.
         target = next((ref for ref, old in found.items() if " | @home: " in old), next(iter(found)))
         kept = [part for part in found[target].split(" | ")[1:]
-                if part.startswith("@") and not part.startswith(("@view: ", "@pin: ", "@hold: ", "@beat: ", "@home: ", "@week: ", "@limits: ", "@tools: ", "@profiles: ", "@primary: ", "@accts: ", "@cfg: ", "@packets: ", "@proj: ", "@repo: "))]
+                if part.startswith("@") and not part.startswith(("@view: ", "@pin: ", "@hold: ", "@beat: ", "@home: ", "@week: ", "@limits: ", "@tools: ", "@profiles: ", "@primary: ", "@accts: ", "@cfg: ", "@packets: ", "@aacc: ", "@proj: ", "@repo: "))]
         strip = {target: kept + general_marks()}
     for workspace, old in found.items():
         parts = old.split(" | ")
@@ -3104,6 +3161,7 @@ def main():
     codex_tabs = {}  # Codex folder -> surface ids of the tabs that run Codex with it (a wrapper and its program share one)
     tab_profiles = {}  # surface id -> the start profile of the tool in that tab ("sandbox")
     tool_tabs = {}  # surface id -> (tool, pid) of the first process of an OVERLAP_TOOLS tool in that tab
+    aacc_waits = {}  # AACC lead card id -> surface id of the tab where its wait command runs
     part_fields = {}  # pid (Claude Code) or surface id (Antigravity) -> the fields of its part, which overlaps extend
     reports = reports_read(time.time())
     for line in run(["ps", "eww", "-ax", "-o", "pid=,tty=,command="]).stdout.splitlines():
@@ -3116,6 +3174,9 @@ def main():
         profile = PROFILE_ENV.search(line)
         if profile:
             tab_profiles[key] = profile.group(1)
+        lead = AACC_WAIT.search(command)
+        if lead:
+            aacc_waits[lead.group(1)] = key
         # The tool is the program, or the script that an interpreter runs ("node /opt/bin/opencode").
         programs = [os.path.basename(word) for word in command.split(" ", 2)[:2]]
         screen_tool = next((tool for program in programs for tool in SCREEN_TOOLS if program == tool or program.startswith(tool + "-")), "")
@@ -3233,6 +3294,7 @@ def main():
         if by_id[key][2]:
             models.setdefault(by_id[key][2], []).append(ended_part(key, sid, title, folder, home, last, brief))
     leads_refresh(names, agy_live)
+    aacc_refresh(aacc_waits, {key: name for key, name, *_rest in live})
     cache_save()
     models = {space: [part if isinstance(part, str) else part[0] + " · ".join(part[1]) for part in parts]
               for space, parts in models.items()}

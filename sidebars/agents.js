@@ -547,6 +547,21 @@ const packets = computed(() => {
   }
   return Object.values(found);
 });
+// Workers that AACC (a board that starts workers) has in its queue until the owner clicks Start there:
+// "@aacc: <card id>=<tool>=<epoch>=<project>=<title>;..." from label-tabs.py. Each is a NEEDS YOU card (startRow).
+const aaccStarts = computed(() => {
+  const found = {};
+  for (const w of data.workspaces() ?? []) {
+    const part = descOf(w).split(" | ").find((p) => p.startsWith("@aacc: "));
+    for (const item of part ? part.slice(7).split(";").slice(0, 12) : []) {
+      const [id, tool, at, project, title, ...more] = item.split("=");
+      if (more.length || !/^[0-9a-f]{12}$/.test(id ?? "") || !/^[a-z]{1,12}$/.test(tool ?? "") || !/^\d{1,12}$/.test(at ?? "")
+        || !/^[A-Za-z0-9 .,:()\/'-]{0,24}$/.test(project ?? "") || !/^[A-Za-z0-9 .,:()\/'-]{0,48}$/.test(title ?? "")) continue;
+      found[id] = { key: "s:" + id, kind: "start", tool, askedAt: Number(at), project, title };
+    }
+  }
+  return Object.values(found);
+});
 // Workers and their leads, from the launch records of READY TO LAUNCH: the tab that a packet block launched in, and
 // the lead that wrote the packet. A lead counts only when exactly one tab carries its name. leadOf: worker tab id ->
 // lead name. leads: lead name -> { tabId, wsId, sid, workers: [{ name, status, report }] }.
@@ -571,9 +586,11 @@ const crew = computed(() => {
   for (const w of all) {
     const models = sessionsOf(w);
     for (const t of w.tabs ?? []) {
-      const lead = byTab[String(t.id ?? "").toUpperCase()], name = sessionName(t.title);
-      if (!lead || !leads[lead] || !name || name === lead) continue;
+      const lead = byTab[String(t.id ?? "").toUpperCase()];
       const a = (w.agents ?? []).find((x) => x.panelId === t.id && x.status !== "ended");
+      // Only Claude Code and Antigravity tabs carry a session name; another worker goes by the name of its tool.
+      const name = sessionName(t.title) || String(a?.kind ?? "");
+      if (!lead || !leads[lead] || !name || name === lead) continue;
       leadOf[String(t.id).toUpperCase()] = lead;
       leads[lead].workers.push({ name, status: a ? a.status : "ended", report: models[name]?.report ?? "" });
     }
@@ -928,6 +945,11 @@ const view = computed(() => {
     // A waiting session also shows in the top block; its copy in the workspace has its own key.
     for (const r of rows) if (!r.pinned) expand(r.look === "needs_input" || r.owed ? { ...inGroup(r), key: r.key + ":w" } : inGroup(r), out);
   }
+  // The AACC workers that wait for a Start belong to no workspace and no account: only a chip, an account or a search
+  // hides them.
+  const starts = acctFilter() ? [] : aaccStarts().filter((s) => matches(s.title) || matches(s.project) || matches(s.tool));
+  chips.needs += starts.length;
+  if (!filter() || filter() === "needs") waiting.push(...starts);
   // "Needs you": every waiting session of every workspace (an ask or a step for the owner), longest wait first, above
   // the groups. A wait with no known start sorts first.
   waiting.sort((x, y) => x.askedAt - y.askedAt);
@@ -946,7 +968,7 @@ const view = computed(() => {
     ];
     const list = [];
     for (const [title, color, test] of SECTIONS) {
-      const rows = flat.filter(test).sort((x, y) => x.age - y.age);
+      const rows = [...(title === "NEEDS YOU" ? waiting.filter((r) => r.kind === "start") : []), ...flat.filter(test).sort((x, y) => x.age - y.age)];
       if (rows.length === 0) continue;
       list.push({ key: "h:state:" + title, kind: "header", needsYou: true, wsTitle: title, wsColor: color, count: rows.length });
       // A NEEDS YOU row is a card with a third line (agentRow): a key of its own keeps its template fixed.
@@ -1484,6 +1506,11 @@ function openPacket(pk) {
   if (!PACKET_PATH.test(pk.path) || !wsId) return;
   openedHashes[pk.path] = Object.fromEntries(packets().filter((p) => p.path === pk.path).map((p) => [p.n, p.hash]));
   cmux("surface.create", { workspace_id: wsId, focus: true, initial_command: '"$SHELL" -lic \'LESS= LESSSECURE=1 less -U -- ' + pk.path + '; ' + STAY_SHELL + '\'' });
+}
+// Opens the AACC board in the browser: a tab runs the fixed command "aacc open" (a one-time sign-in link).
+function openAacc() {
+  const wsId = data.selectedId();
+  if (wsId) cmux("surface.create", { workspace_id: wsId, focus: true, initial_command: '"$SHELL" -lic \'aacc open; ' + STAY_SHELL + '\'' });
 }
 function launch(wsId, item, profile) {
   const who = item.acct || accountMarks().primary;
@@ -2126,6 +2153,27 @@ function packetRow(entry) {
     .contextMenu([Menu(first.launched ? "Launch Again" : "Launch", menu)]);
 }
 
+// A worker that AACC queued: its title, then "start", its tool and project, how long it waits and the owner's step. The
+// panel starts no worker: a click opens a tab that runs the fixed command "aacc open", which opens the board.
+function startRow(entry) {
+  const text = () => [entry().tool, entry().project, entry().askedAt ? "waiting " + fmtElapsed((data.clock()?.epoch ?? 0) - entry().askedAt) : "",
+    "click Start on the AACC board"].filter(Boolean).join(" · ");
+  return HStack({ spacing: 6 }, [
+    VStack({ spacing: 4 }, [
+      Text(() => entry().title || "AACC worker").font(12).monospaced().weight("semibold").lineLimit(1).truncation("tail"),
+      HStack({ spacing: 0 }, [
+        Text("start").font(11).monospaced().weight("semibold").lineLimit(1).fixedSize().color(ORANGE).paddingTrailing(6),
+        Text(text).font(11).monospaced().color(META).lineLimit(1).truncation("tail").help(text),
+      ]),
+    ]),
+    Spacer(),
+  ])
+    .paddingLeading(9).paddingTrailing(8).paddingVertical(5)
+    .background("#FFFFFF0A").cornerRadius(10).hoverBackground("#FFFFFF0D")
+    .frame({ maxWidth: "infinity" })
+    .onTap(openAacc);
+}
+
 function agentRow(entry) {
   const hot = () => entry().look === "needs_input" || entry().stalled;
   const need = () => needText(entry(), data.clock()?.epoch ?? 0);
@@ -2279,7 +2327,7 @@ sidebar(() =>
       Text("Agents").font(14).monospaced().weight("semibold").lineLimit(1).fixedSize(),
       Spacer(),
       // One count per state in words: orange needs you, blue working, green idle. Then the cost estimate.
-      headCount(() => counts().needs_input + counts().owed, "need you", ORANGE, "needs"),
+      headCount(() => counts().needs_input + counts().owed + aaccStarts().length, "need you", ORANGE, "needs"),
       headCount(() => counts().working, "working", BLUE_TEXT, "working"),
       // The idle chip means idle for 1 hour or more, and this count holds every idle session: no tap.
       headCount(() => counts().idle, "idle", "#34C759"),
@@ -2367,6 +2415,7 @@ sidebar(() =>
         if (entry.kind === "child") return childRow(e);
         if (entry.kind === "detail") return detailRow(e);
         if (entry.kind === "packet") return packetRow(e);
+        if (entry.kind === "start") return startRow(e);
         return agentRow(e);
       }
     )]),

@@ -653,7 +653,7 @@ codex_ask = ["Would you like to run the following command?", "› 1. Yes, procee
 check("a Codex approval whose hint offers esc to cancel reads as asks, not working", screen(codex_ask, "codex") == "asks")
 
 # Antigravity: the status line script keeps the quota windows only, and the watcher turns them into limit items.
-import json, subprocess
+import json, sqlite3, subprocess
 agy_home = tempfile.mkdtemp()
 script = os.path.join(os.path.dirname(os.path.abspath(__file__)), "..", "statusline", "agy-statusline.sh")
 record = {"email": "someone@example.com", "plan_tier": "pro", "quota": {
@@ -845,6 +845,23 @@ finally:
 # worktree. The overlap fields reach the description part of each, the Codex tab too.
 e2e_home = tempfile.mkdtemp()
 saved = (os.environ["HOME"], watcher.TABS_FILE, watcher.STARTS_FILE, watcher.CACHE, watcher.run, watcher.write_hive, watcher.write_history)
+
+
+def aacc_board(path, cards, grants=()):
+    """A made-up AACC database, in WAL mode as the real one, with the columns that the watcher reads."""
+    con = sqlite3.connect(path)
+    con.execute("PRAGMA journal_mode = WAL")
+    con.executescript("""CREATE TABLE projects (id TEXT, name TEXT);
+        CREATE TABLE cards (id TEXT, project_id TEXT, parent_card_id TEXT, role TEXT, column_state TEXT, title TEXT, tool TEXT,
+            packet_path TEXT, block_n INTEGER, hash16 TEXT, live_status TEXT, updated_at TEXT);
+        CREATE TABLE delegation_rules (project_id TEXT, lead_session_id TEXT, allowed_classes_json TEXT, created_at TEXT);
+        INSERT INTO projects VALUES ('p1', 'shop | api');""")
+    con.executemany("INSERT INTO cards VALUES (?, 'p1', ?, ?, ?, ?, ?, ?, ?, ?, ?, '2027-01-15T08:00:00.123456Z')", cards)
+    con.executemany("INSERT INTO delegation_rules VALUES ('p1', ?, ?, ?)", grants)
+    con.commit()
+    con.close()
+
+
 os.environ["HOME"] = e2e_home
 watcher.TABS_FILE, watcher.STARTS_FILE, watcher.CACHE = os.path.join(e2e_home, "tabs.json"), os.path.join(e2e_home, "starts.json"), None
 write(ov("ov-a", "app.py"), "x\n")
@@ -857,7 +874,19 @@ codex = subprocess.Popen(["sleep", "30"], cwd=ov("ov-w"))
 # Tab 4 runs OpenCode (a pid with no process: no folder); its screen shows only a pulse frame, which is busy for
 # OpenCode only, so "screen working" proves that the pass hands each tab's tool to screen_state.
 ps_text = "\n".join([f"201 ttys001 claude CMUX_SURFACE_ID={tab_id(1)}", f"202 ttys002 claude CMUX_SURFACE_ID={tab_id(2)}",
-                     f"{codex.pid} ttys003 codex CMUX_SURFACE_ID={tab_id(3)}", f"999999 ttys004 opencode CMUX_SURFACE_ID={tab_id(4)}"])
+                     f"{codex.pid} ttys003 codex CMUX_SURFACE_ID={tab_id(3)}", f"999999 ttys004 opencode CMUX_SURFACE_ID={tab_id(4)}",
+                     # main-a1 leads an AACC worker: the command that waits for it runs in the tab of main-a1.
+                     f"999998 ttys001 /opt/bin/python3 -P -m aacc wait --lead {'a' * 12} --db /x/piano.db HOME=/x CMUX_SURFACE_ID={tab_id(1)} X=1"])
+saved_aacc, watcher.AACC_DB = watcher.AACC_DB, os.path.join(e2e_home, "piano.db")
+lead_row = lambda card: (card, None, "lead", "lead", "Lead", "claude", "", None, "", "idle")
+aacc_board(watcher.AACC_DB, [
+    lead_row("a" * 12), lead_row("b" * 12), lead_row("c" * 12),
+    ("1" * 12, "a" * 12, "worker", "workers", "Fix; the = login | test · now", "codex", "/p.md", 1, "0" * 16, "queued"),
+    ("2" * 12, "b" * 12, "worker", "workers", "Starts by itself", "codex", "/p.md", 1, "0" * 16, "queued"),
+    ("3" * 12, "c" * 12, "worker", "workers", "Grant taken back", "grok", "/p.md", 1, "0" * 16, "queued"),
+    ("4" * 12, "a" * 12, "worker", "workers", "Runs", "codex", "/p.md", 1, "0" * 16, "working"),
+    ("5" * 12, "a" * 12, "worker", "archived", "Put away", "codex", "/p.md", 1, "0" * 16, "queued"),
+], [("b" * 12, '["start_workers"]', "2027-01-01"), ("c" * 12, '["start_workers"]', "2027-01-01"), ("c" * 12, '[]', "2027-01-02")])
 e2e_tree = {"windows": [{"ref": "workspace:1", "description": "/work", "panes": [
     {"ref": f"surface:{n}", "id": tab_id(n), "title": f"t{n}"} for n in (1, 2, 3, 4)]}]}
 described = []
@@ -907,7 +936,14 @@ finally:
     codex.wait()
     os.environ["HOME"], watcher.TABS_FILE, watcher.STARTS_FILE, watcher.CACHE, watcher.run, watcher.write_hive, watcher.write_history = saved
     os.environ["TMPDIR"] = saved_tmp
+    watcher.AACC_DB = saved_aacc
 parts = {part.split(": ", 1)[0]: part for part in (described[-1].split(" | ") if described else [])}
+check("a whole pass lists the AACC workers that wait for the owner's Start, with a cleaned title; not one that the board starts"
+      " by itself, one that runs or one that was put away",
+      parts.get("@aacc") == f"@aacc: {'1' * 12}=codex=1800000000=shop api=Fix the login test now;"
+                            f"{'3' * 12}=grok=1800000000=shop api=Grant taken back")
+check("a whole pass keeps which session leads an AACC card, from the wait command in its tab",
+      json.load(open(os.path.join(e2e_home, "starts.json"))).get("aacc") == {"a" * 12: "main-a1"})
 check("a whole pass puts the git overlap on both sessions and on the Codex tab",
       "overlap 1 · with app.py ↔ main-b2" in parts.get("main-a1", "")
       and "overlap 2 · with app.py ↔ main-a1; new.py ↔ codex tab" in parts.get("main-b2", "")
@@ -1165,6 +1201,56 @@ try:
     watcher.PACKET_LEADS["/private/tmp/claude/session-prompts-gone-" + pk_slug + ".md"] = ("old", 1)
     watcher.leads_refresh({}, [])
     check("the lead of a packet that no longer exists is dropped", list(watcher.PACKET_LEADS) == [pk])
+
+    # An AACC worker: AACC's own script wrote the packet, so no session's Write names it. The board knows the lead.
+    pk_db = os.path.join(pk_box, "piano.db")
+    pk_lead_tab = "AAAAAAAA-0000-0000-0000-000000000008"
+    aacc_board(pk_db, [("a" * 12, None, "lead", "lead", "Lead", "claude", "", None, "", "idle"),
+                       ("b" * 12, None, "lead", "lead", "Board lead", "claude", pk_dash, 1, "", "idle"),
+                       ("1" * 12, "a" * 12, "worker", "workers", "One", "codex", pk, 1, h1, "working"),
+                       ("2" * 12, "b" * 12, "worker", "workers", "Two", "codex", pk, 2, h2, "working"),
+                       ("3" * 12, "a" * 12, "worker", "workers", "Three", "codex", pk, 3, "f" * 16, "working")])
+    pk_saved = watcher.AACC_DB, watcher.STARTS_FILE, watcher.CACHE
+    watcher.AACC_DB, watcher.STARTS_FILE, watcher.CACHE = pk_db, os.path.join(pk_box, "starts.json"), {"aacc": {"9" * 12: "gone"}}
+    watcher.PACKET_LEADS.clear()
+    with open(watcher.LAUNCHES_FILE, "a") as fh:
+        fh.write(f"{pk_lead_tab}\t{pk_dash}\t1\t{int(time.time()) - 60}\n")
+
+    def pk_leads():
+        """{block number: lead} of the test packet."""
+        return {item.split("=")[1]: item.split("=")[2] for item in watcher.packets_part()[len("@packets: "):].split(";") if item.startswith(pk + "=")}
+
+    watcher.aacc_refresh({"a" * 12: "TAB-A"}, {"TAB-A": "lead-a", pk_lead_tab: "lead-b"})
+    check("an AACC worker's lead is the session whose wait command names the lead's card, or the one in the tab that the board"
+          " launched the lead in; a block whose text is not the one on the card has none", pk_leads() == {"1": "lead-a", "2": "lead-b", "03": ""})
+    watcher.aacc_refresh({}, {"TAB-A": "lead-a"})
+    check("the lead stays known after its wait command ended, and a card that is gone is forgotten",
+          pk_leads()["1"] == "lead-a" and watcher.cache_load()["aacc"] == {"a" * 12: "lead-a"})
+    # AACC writes one packet per worker, so a day of work holds far more than six.
+    newer = [f"/private/tmp/claude/session-prompts-{pk_slug}-new{n}.md" for n in range(7)]
+    pk_time = os.path.getmtime(pk)
+    try:
+        for path in newer:
+            shutil.copy(pk_chg, path)
+        os.utime(pk, (pk_time - 3600, pk_time - 3600))
+        listed = {item.split("=")[0] for item in watcher.packets_part()[len("@packets: "):].split(";")}
+        check("seven newer packets do not take a started worker's lead away, and only six packets with no start are listed",
+              pk_leads().get("1") == "lead-a" and len(listed & set(newer)) == 6)
+    finally:
+        os.utime(pk, (pk_time, pk_time))
+        for path in newer:
+            os.remove(path)
+    with open(pk_db, "w") as fh:
+        fh.write("not a database, but long enough to be read as one" * 40)
+    with contextlib.redirect_stderr(io.StringIO()) as said:
+        watcher.aacc_refresh({}, {})
+    check("an AACC database that cannot be read gives no lead and no card, and says so",
+          pk_leads()["1"] == "" and not watcher.AACC_QUEUE and "AACC" in said.getvalue())
+    os.remove(pk_db)
+    with contextlib.redirect_stderr(io.StringIO()) as said:
+        watcher.aacc_refresh({}, {})
+    check("a Mac without AACC gets no message", said.getvalue() == "" and not watcher.AACC_QUEUE)
+    watcher.AACC_DB, watcher.STARTS_FILE, watcher.CACHE = pk_saved
 
     sid = "11111111-2222-3333-4444-555555555555"
     watcher.EDITS[sid] = {pk: 100, "/private/tmp/claude/notes.md": 120}

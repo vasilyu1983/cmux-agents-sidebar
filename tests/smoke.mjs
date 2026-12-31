@@ -1598,5 +1598,54 @@ check("a launched worker shows its lead, and Paste report runs only report-send.
   ctx.__setData("workspaces", JSON.stringify(workspaces));
 });
 
+// AACC (a board that starts workers): a worker that it queued waits for the owner's Start, so it gets a NEEDS YOU card.
+// The panel starts nothing: a tap opens the board with one fixed command.
+check("an AACC worker that waits for Start is a NEEDS YOU card, and a tap opens the board only", () => {
+  const ID = "0123456789ab";
+  const board = (part) => ctx.__setData("workspaces", JSON.stringify([{ ...workspaces[0], description: apiDescription + " | @aacc: " + part }, ...workspaces.slice(1)]));
+  const shown = (t) => withText((x) => x === t);
+  const TITLE = "Fix the login test now", good = ID + "=codex=" + (EPOCH - 300) + "=shop api=" + TITLE;
+  board(good);
+  must(shown("2 need you").length === 1, "the head does not count the card: " + withText((t) => t.includes("need you")).map((n) => n.props.text).join(" | "));
+  must(shown(TITLE).length === 1 && shown("start").length === 1, "no card: " + textOf());
+  must(withText((t) => t.includes("codex") && t.includes("shop api") && t.includes("waiting 5m") && t.includes("Start")).length === 1, "the card does not say who, where, how long and what to do");
+  const before = cmuxCalls().length;
+  ctx.__dispatch(tapTarget(shown(TITLE)[0]).id, "tap", null);
+  const calls = cmuxCalls().slice(before);
+  must(calls.length === 1 && calls[0].method === "surface.create" && calls[0].params.initial_command.startsWith("\"$SHELL\" -lic 'aacc open; exec ")
+    && !JSON.stringify(calls[0]).includes(ID) && !JSON.stringify(calls[0]).includes("login"), "the tap: " + JSON.stringify(calls));
+  tap(shown("By state")[0]);
+  must(shown(TITLE).length === 1, "By state shows the card " + shown(TITLE).length + " times");
+  tap(shown("Sessions")[0]);
+  // The filters: the card belongs to "needs you" and to no other chip.
+  tap(shown("2 need you")[0]);
+  must(shown(TITLE).length === 1, "the needs filter hides the card");
+  tap(shown("2 working")[0]);
+  must(shown(TITLE).length === 0, "the working filter shows the card");
+  tap(shown("2 working")[0]);
+  // A malformed item is left out: an extra field, a tool or an id of another form, a title with a mark that the watcher removes.
+  for (const bad of [good + "=x", good.replace("codex", "co dex"), good.replace(ID, "../x"), good.replace("Fix", "$(id)"), good.replace(String(EPOCH - 300), "soon")]) {
+    board(bad);
+    must(shown("1 need you").length === 1 && shown("start").length === 0, "a malformed item made a card: " + bad);
+  }
+  ctx.__setData("workspaces", JSON.stringify(workspaces));
+});
+
+// A Codex tab has no "[name]" in its title. Its row still says which session leads it.
+check("a Codex worker with no session name shows its lead, and the lead lists it", () => {
+  const P = "/private/tmp/claude/session-prompts-demo.md", H = "0123456789abcdef";
+  const W = (n) => "99999999-0000-0000-0000-00000000000" + n;
+  ctx.__setData("workspaces", JSON.stringify([{
+    id: "ws-cx", title: "cx", directory: "/work/cx", color: "#336699", selected: true, unread: 0,
+    description: ["/work/cx", "@home: " + HOME, "@packets: " + P + "=1=lead-1=" + W(2) + "=" + H + "=Fix it", "lead-1: sonnet"].join(" | "),
+    tabs: [tab(1, "[lead-1] t", { id: W(1) }), tab(2, "codex", { id: W(2) })],
+    agents: [agent("lead-1", W(1), "idle", "claude"), agent("cx", W(2), "working", "codex")], prs: [],
+  }]));
+  must(withText((t) => t === "← lead-1").length === 1, "no lead pill: " + textOf());
+  for (const m of withText((t) => t === "›")) tap(m);
+  mustContain(textOf(), "codex working");
+  ctx.__setData("workspaces", JSON.stringify(workspaces));
+});
+
 console.log(failed === 0 ? "\nOK: all checks passed (runtime: " + path.basename(path.dirname(runtimePath)) + ")" : "\nFAILED: " + failed + " check(s)");
 process.exit(failed === 0 ? 0 : 1);
