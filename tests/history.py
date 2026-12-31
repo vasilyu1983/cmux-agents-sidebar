@@ -853,10 +853,11 @@ def aacc_board(path, cards, grants=()):
     con.execute("PRAGMA journal_mode = WAL")
     con.executescript("""CREATE TABLE projects (id TEXT, name TEXT);
         CREATE TABLE cards (id TEXT, project_id TEXT, parent_card_id TEXT, role TEXT, column_state TEXT, title TEXT, tool TEXT,
-            packet_path TEXT, block_n INTEGER, hash16 TEXT, live_status TEXT, updated_at TEXT);
+            packet_path TEXT, block_n INTEGER, hash16 TEXT, live_status TEXT, created_at TEXT, updated_at TEXT);
         CREATE TABLE delegation_rules (project_id TEXT, lead_session_id TEXT, allowed_classes_json TEXT, created_at TEXT);
         INSERT INTO projects VALUES ('p1', 'shop | api');""")
-    con.executemany("INSERT INTO cards VALUES (?, 'p1', ?, ?, ?, ?, ?, ?, ?, ?, ?, '2027-01-15T08:00:00.123456Z')", cards)
+    con.executemany("INSERT INTO cards VALUES (?, 'p1', ?, ?, ?, ?, ?, ?, ?, ?, ?, '2027-01-15T08:00:00.123456Z',"
+                    " '2027-01-15T10:00:00Z')", cards)
     con.executemany("INSERT INTO delegation_rules VALUES ('p1', ?, ?, ?)", grants)
     con.commit()
     con.close()
@@ -880,13 +881,15 @@ ps_text = "\n".join([f"201 ttys001 claude CMUX_SURFACE_ID={tab_id(1)}", f"202 tt
 saved_aacc, watcher.AACC_DB = watcher.AACC_DB, os.path.join(e2e_home, "piano.db")
 lead_row = lambda card: (card, None, "lead", "lead", "Lead", "claude", "", None, "", "idle")
 aacc_board(watcher.AACC_DB, [
-    lead_row("a" * 12), lead_row("b" * 12), lead_row("c" * 12),
+    lead_row("a" * 12), lead_row("b" * 12), lead_row("c" * 12), ("d" * 12, None, "lead", "archived", "Put away", "claude", "", None, "", "idle"),
     ("1" * 12, "a" * 12, "worker", "workers", "Fix; the = login | test · now", "codex", "/p.md", 1, "0" * 16, "queued"),
     ("2" * 12, "b" * 12, "worker", "workers", "Starts by itself", "codex", "/p.md", 1, "0" * 16, "queued"),
     ("3" * 12, "c" * 12, "worker", "workers", "Grant taken back", "grok", "/p.md", 1, "0" * 16, "queued"),
+    ("6" * 12, "d" * 12, "worker", "workers", "Lead put away", "codex", "/p.md", 1, "0" * 16, "queued"),
     ("4" * 12, "a" * 12, "worker", "workers", "Runs", "codex", "/p.md", 1, "0" * 16, "working"),
     ("5" * 12, "a" * 12, "worker", "archived", "Put away", "codex", "/p.md", 1, "0" * 16, "queued"),
-], [("b" * 12, '["start_workers"]', "2027-01-01"), ("c" * 12, '["start_workers"]', "2027-01-01"), ("c" * 12, '[]', "2027-01-02")])
+], [("b" * 12, '["start_workers"]', "2027-01-01"), ("c" * 12, '["start_workers"]', "2027-01-01"), ("c" * 12, '[]', "2027-01-02"),
+    ("d" * 12, '["start_workers"]', "2027-01-01")])
 e2e_tree = {"windows": [{"ref": "workspace:1", "description": "/work", "panes": [
     {"ref": f"surface:{n}", "id": tab_id(n), "title": f"t{n}"} for n in (1, 2, 3, 4)]}]}
 described = []
@@ -938,12 +941,14 @@ finally:
     os.environ["TMPDIR"] = saved_tmp
     watcher.AACC_DB = saved_aacc
 parts = {part.split(": ", 1)[0]: part for part in (described[-1].split(" | ") if described else [])}
-check("a whole pass lists the AACC workers that wait for the owner's Start, with a cleaned title; not one that the board starts"
-      " by itself, one that runs or one that was put away",
+check("a whole pass lists the AACC workers that wait for the owner's Start, with a cleaned title and the time they were made (a reorder"
+      " changes the other time); not one that the board starts by itself, one that runs or one that was put away",
       parts.get("@aacc") == f"@aacc: {'1' * 12}=codex=1800000000=shop api=Fix the login test now;"
-                            f"{'3' * 12}=grok=1800000000=shop api=Grant taken back")
+                            f"{'3' * 12}=grok=1800000000=shop api=Grant taken back;"
+                            # The board starts workers by itself only for a lead that is still on it.
+                            f"{'6' * 12}=codex=1800000000=shop api=Lead put away")
 check("a whole pass keeps which session leads an AACC card, from the wait command in its tab",
-      json.load(open(os.path.join(e2e_home, "starts.json"))).get("aacc") == {"a" * 12: "main-a1"})
+      json.load(open(os.path.join(e2e_home, "starts.json"))).get("aacc") == {"a" * 12: "aaaaaaaa" + SID[8:]})
 check("a whole pass puts the git overlap on both sessions and on the Codex tab",
       "overlap 1 · with app.py ↔ main-b2" in parts.get("main-a1", "")
       and "overlap 2 · with app.py ↔ main-a1; new.py ↔ codex tab" in parts.get("main-b2", "")
@@ -1211,7 +1216,7 @@ try:
                        ("2" * 12, "b" * 12, "worker", "workers", "Two", "codex", pk, 2, h2, "working"),
                        ("3" * 12, "a" * 12, "worker", "workers", "Three", "codex", pk, 3, "f" * 16, "working")])
     pk_saved = watcher.AACC_DB, watcher.STARTS_FILE, watcher.CACHE
-    watcher.AACC_DB, watcher.STARTS_FILE, watcher.CACHE = pk_db, os.path.join(pk_box, "starts.json"), {"aacc": {"9" * 12: "gone"}}
+    watcher.AACC_DB, watcher.STARTS_FILE, watcher.CACHE = pk_db, os.path.join(pk_box, "starts.json"), {"aacc": {"9" * 12: "sid-gone"}}
     watcher.PACKET_LEADS.clear()
     with open(watcher.LAUNCHES_FILE, "a") as fh:
         fh.write(f"{pk_lead_tab}\t{pk_dash}\t1\t{int(time.time()) - 60}\n")
@@ -1220,12 +1225,14 @@ try:
         """{block number: lead} of the test packet."""
         return {item.split("=")[1]: item.split("=")[2] for item in watcher.packets_part()[len("@packets: "):].split(";") if item.startswith(pk + "=")}
 
-    watcher.aacc_refresh({"a" * 12: "TAB-A"}, {"TAB-A": "lead-a", pk_lead_tab: "lead-b"})
+    watcher.aacc_refresh({"a" * 12: "TAB-A"}, {"TAB-A": ("sid-a", "lead-a"), pk_lead_tab: ("sid-b", "lead-b")})
     check("an AACC worker's lead is the session whose wait command names the lead's card, or the one in the tab that the board"
           " launched the lead in; a block whose text is not the one on the card has none", pk_leads() == {"1": "lead-a", "2": "lead-b", "03": ""})
-    watcher.aacc_refresh({}, {"TAB-A": "lead-a"})
-    check("the lead stays known after its wait command ended, and a card that is gone is forgotten",
-          pk_leads()["1"] == "lead-a" and watcher.cache_load()["aacc"] == {"a" * 12: "lead-a"})
+    watcher.aacc_refresh({}, {"TAB-X": ("sid-a", "renamed"), "TAB-A": ("sid-x", "lead-a"), pk_lead_tab: ("sid-y", "lead-b")})
+    check("the lead stays known after its wait command ended, under its new name and in another tab; a new session in the lead's old"
+          " tab, or with its old name, is not the lead; a card that is gone is forgotten",
+          pk_leads() == {"1": "renamed", "2": "", "03": ""} and watcher.cache_load()["aacc"] == {"a" * 12: "sid-a", "b" * 12: "sid-b"})
+    watcher.aacc_refresh({}, {"TAB-A": ("sid-a", "lead-a")})
     # AACC writes one packet per worker, so a day of work holds far more than six.
     newer = [f"/private/tmp/claude/session-prompts-{pk_slug}-new{n}.md" for n in range(7)]
     pk_time = os.path.getmtime(pk)

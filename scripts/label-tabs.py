@@ -1944,12 +1944,13 @@ def plain_title(text, limit=48):
     return " ".join(re.sub(r"[^A-Za-z0-9 .,:()/'-]", " ", str(text)).split())[:limit]
 
 
-def aacc_refresh(waits, tab_names):
+def aacc_refresh(waits, sessions):
     """Reads the board of AACC, read-only. AACC_QUEUE gets one "<card id>=<tool>=<epoch>=<project>=<title>" per worker that
     waits for your Start (not one that the board starts by itself), at most 12. AACC_LEADS gets the lead of each worker,
     since AACC writes the packet itself and no session's Write names it. The lead is the session in the tab where the
-    lead's wait command ran (waits: lead card id -> tab id; the name stays in the cache when the command ends), else the
-    one in the tab where the board launched the lead. No database, no items. tab_names: tab id -> session name."""
+    lead's wait command ran (waits: lead card id -> tab id), else the first one seen in the tab where the board launched
+    the lead. The cache keeps its session id, so the lead stays known when the command ends or the session is renamed, and
+    a later session in that tab is not the lead. No database, no items. sessions: tab id -> (session id, name), live ones."""
     AACC_QUEUE.clear()
     AACC_LEADS.clear()
     if not os.path.isfile(AACC_DB):
@@ -1957,13 +1958,14 @@ def aacc_refresh(waits, tab_names):
     try:
         with contextlib.closing(sqlite3.connect(f"file:{urllib.parse.quote(AACC_DB)}?mode=ro", uri=True, timeout=2)) as con:
             queued = con.execute(
-                "SELECT c.id, c.tool, coalesce(strftime('%s', c.updated_at), 0), p.name, c.title"
+                "SELECT c.id, c.tool, coalesce(strftime('%s', c.created_at), 0), p.name, c.title"
                 " FROM cards c JOIN projects p ON p.id = c.project_id"
                 " WHERE c.role = 'worker' AND c.column_state = 'workers' AND c.live_status = 'queued'"
-                # The newest grant of the lead decides: with "start_workers" the board starts its workers without you.
+                # The newest grant of a lead that is still on the board decides: with "start_workers" its workers start without you.
+                " AND NOT (EXISTS (SELECT 1 FROM cards l WHERE l.id = c.parent_card_id AND l.role = 'lead' AND l.column_state = 'lead')"
                 " AND coalesce((SELECT d.allowed_classes_json FROM delegation_rules d WHERE d.project_id = c.project_id"
                 " AND d.lead_session_id = c.parent_card_id ORDER BY d.created_at DESC, d.rowid DESC LIMIT 1), '')"
-                " NOT LIKE '%\"start_workers\"%' ORDER BY c.updated_at LIMIT 12").fetchall()
+                " LIKE '%\"start_workers\"%') ORDER BY c.created_at LIMIT 12").fetchall()
             workers = con.execute(
                 "SELECT w.packet_path, w.block_n, w.hash16, l.id, l.packet_path, l.block_n FROM cards w"
                 " JOIN cards l ON l.id = w.parent_card_id WHERE w.role = 'worker' ORDER BY w.updated_at DESC LIMIT 200").fetchall()
@@ -1974,12 +1976,16 @@ def aacc_refresh(waits, tab_names):
         if re.fullmatch(r"[0-9a-f]{12}", card) and re.fullmatch(r"[a-z]{1,12}", tool):
             AACC_QUEUE.append(f"{card}={tool}={at}={plain_title(project, 24)}={plain_title(title)}")
     kept = cache_load().setdefault("aacc", {})
-    kept.update({lead: tab_names[tab] for lead, tab in waits.items() if tab in tab_names})
+    names = {sid: name for sid, name in sessions.values() if sid}
+    kept.update({lead: sessions[tab][0] for lead, tab in waits.items() if tab in sessions})
     for lead in set(kept) - {row[3] for row in workers}:
         del kept[lead]
     launched = launches_read(time.time())
     for path, number, digest, lead, lead_path, lead_number in workers:
-        name = kept.get(lead) or tab_names.get(launched.get((lead_path, str(lead_number))), "")
+        start = launched.get((lead_path, str(lead_number)))
+        if start in sessions:
+            kept.setdefault(lead, sessions[start][0])
+        name = names.get(kept.get(lead), "")
         if re.fullmatch(r"[A-Za-z0-9._-]{1,24}", name):
             AACC_LEADS[(path, str(number), digest)] = name
 
@@ -3294,7 +3300,7 @@ def main():
         if by_id[key][2]:
             models.setdefault(by_id[key][2], []).append(ended_part(key, sid, title, folder, home, last, brief))
     leads_refresh(names, agy_live)
-    aacc_refresh(aacc_waits, {key: name for key, name, *_rest in live})
+    aacc_refresh(aacc_waits, {key: (sid, name) for key, sid, name, *_rest in past})
     cache_save()
     models = {space: [part if isinstance(part, str) else part[0] + " · ".join(part[1]) for part in parts]
               for space, parts in models.items()}
