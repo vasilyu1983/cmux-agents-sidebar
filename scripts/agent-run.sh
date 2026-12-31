@@ -3,12 +3,14 @@
 # Starts a coding-agent tool with the account that belongs to the current folder.
 #   agent-run.sh <tool> [arguments for the tool...]
 #   agent-run.sh --which <tool>    prints the account name, or "default" for the tool's normal folder
-#   agent-run.sh <claude|codex|agy> --packet <file> <n> <hash>    starts a worker from block <n> of a lead's packet file
+#   agent-run.sh <claude|codex|agy|grok|opencode> --packet <file> <n> <hash> [--model <model>] [--effort <effort>]
+#                                  starts a worker from block <n> of a lead's packet file; opencode takes no effort
 # Accounts and rules come from ~/.config/cmux/agents-accounts (see examples/agents-accounts.example).
 # Without that file the tool starts exactly as before. AGENT_ACCOUNT=<name> overrides the rules for one start.
 # AGENT_PROFILE=<name> adds the arguments of that profile line of ~/.config/cmux/agents-profiles (see
 # examples/agents-profiles.example) before your own. They pass to the tool as separate words; no shell reads them.
-# The script sets one folder variable for the tool. It reads no login data.
+# The script sets one folder variable for the tool. A packet start of opencode with a model also sets
+# OPENCODE_CONFIG_CONTENT. It reads no login data.
 set -u
 conf="$HOME/.config/cmux/agents-accounts"
 die() { echo "agent-run: $*" >&2; exit 2; }
@@ -28,15 +30,28 @@ case "$tool" in
   *) die "no account support for this tool (supported: claude, codex, opencode, grok)" ;;
 esac
 
-# A packet start: the panel's Launch button runs "agent-run.sh <tool> --packet <file> <n> <hash>". The prompt is the
+# A packet start: the panel's Launch button runs "agent-run.sh <tool> --packet <file> <n> <hash>". A model and an
+# effort are arguments, not variables, so that an older copy of this script refuses them. The prompt is the
 # COMMON block and block <n> of the lead's packet, built here as lane-start.sh builds it, and it reaches the tool as
 # one argument: no shell reads its text. <hash> is the prompt's hash when the panel listed it (label-tabs.py
 # packet_hash), so a file changed since then refuses the start. Any doubt about the file or the number refuses too.
-packet=""
+packet=""; model=""; effort=""
 if [ "${1:-}" = "--packet" ]; then
-  [ "$which_only" = 0 ] && [ $# -eq 4 ] || die "usage: agent-run.sh <claude|codex|agy> --packet <file> <n> <hash>"
-  case "$tool" in claude | codex | agy) ;; *) die "--packet starts claude, codex or agy only" ;; esac
-  packet="$2"; block_n="$3"; want="$4"
+  usage="usage: agent-run.sh <claude|codex|agy|grok|opencode> --packet <file> <n> <hash> [--model <model>] [--effort <effort>]"
+  [ "$which_only" = 0 ] && [ $# -ge 4 ] || die "$usage"
+  packet="$2"; block_n="$3"; want="$4"; shift 4
+  # "]" comes first in the set, the one place where a regular expression reads it as a plain character.
+  model_pattern='^[A-Za-z0-9][]A-Za-z0-9._:/[-]{0,63}$'
+  if [ "${1:-}" = "--model" ] && [ $# -ge 2 ]; then
+    model="$2"; shift 2
+    [[ "$model" =~ $model_pattern ]] || die "the model has 1 to 64 characters from A-Z, a-z, 0-9 and ._:/[]- and starts with a letter or digit"
+  fi
+  if [ "${1:-}" = "--effort" ] && [ $# -ge 2 ]; then
+    effort="$2"; shift 2
+    case "$effort" in low | medium | high | xhigh | max) ;; *) die "the effort must be low, medium, high, xhigh or max" ;; esac
+    [ "$tool" != opencode ] || die "opencode takes no effort"
+  fi
+  [ $# -eq 0 ] || die "$usage"
   [[ "$packet" =~ ^/private/tmp/claude/session-prompts-[A-Za-z0-9._-]+\.md$ ]] || die "the packet must be /private/tmp/claude/session-prompts-<name>.md"
   # /tmp is shared: only a folder of yours that no one else can write keeps another user from swapping the file.
   folder_mode="$(ls -ld /private/tmp/claude 2>/dev/null)"
@@ -61,7 +76,21 @@ $session"
   case "$prompt" in -*) die "the prompt starts with '-'; put a line of text first under '## COMMON'" ;; esac
   got="$(printf '%s' "$prompt" | shasum -a 256)" || die "shasum failed; the prompt is not checked"
   [ "${got:0:16}" = "$want" ] || die "the packet changed since the panel listed it; open it again before you launch"
-  if [ "$tool" = agy ]; then set -- -i "$prompt"; else set -- "$prompt"; fi
+  # Each tool names the model and the effort in its own way. An unset one adds no word.
+  case "$tool" in
+    claude) set -- ${model:+--model "$model"} ${effort:+--effort "$effort"} "$prompt" ;;
+    codex) set -- ${model:+-m "$model"} ${effort:+-c "model_reasoning_effort=$effort"} "$prompt" ;;
+    agy) set -- ${model:+--model "$model"} ${effort:+--effort "$effort"} -i "$prompt" ;;
+    grok) set -- ${model:+-m "$model"} ${effort:+--reasoning-effort "$effort"} "$prompt" ;;
+    opencode)
+      # The interactive start has no model flag; the model goes in this variable. --standalone, because the shared
+      # background service would not see it. The model pattern lets no quote or backslash into the JSON.
+      if [ -n "$model" ]; then
+        [ -z "${OPENCODE_CONFIG_CONTENT+x}" ] || die "OPENCODE_CONFIG_CONTENT is already set; unset it or launch without --model"
+        export OPENCODE_CONFIG_CONTENT="{\"model\":\"$model\"}"
+      fi
+      set -- --standalone --prompt "$prompt" ;;
+  esac
 fi
 
 # The launch record: the panel marks the packet card "launched" and links it to this tab. It holds the tab id, the
@@ -94,6 +123,17 @@ if [ -n "${AGENT_PROFILE:-}" ] && [ "$which_only" = 0 ]; then
     found=1; break
   done <"$pconf"
   [ "$found" = 1 ] || die "no line 'profile $tool $AGENT_PROFILE ...' in $pconf"
+  # A model or an effort from both the profile and the launch: refuse, the order of the words must not decide.
+  for a in "${extra[@]}"; do
+    twice=""
+    case "$tool:$a" in
+      *:--model | *:--model=* | codex:-m* | grok:-m* | opencode:-m* | codex:model=* | codex:-cmodel=* | codex:--config=model=*)
+        [ -z "$model" ] || twice=model ;;
+      claude:--effort* | agy:--effort* | grok:--effort* | grok:--reasoning-effort* | codex:*model_reasoning_effort=*)
+        [ -z "$effort" ] || twice=effort ;;
+    esac
+    [ -z "$twice" ] || die "profile '$AGENT_PROFILE' already sets the $twice; launch without --$twice or use another profile"
+  done
 fi
 
 choice=""

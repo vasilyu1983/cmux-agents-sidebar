@@ -171,7 +171,8 @@ A lead session writes its worker prompts once, in a packet: `/private/tmp/claude
 
 - `Open Packet` opens a tab that shows the file in `less`, read-only (`LESSSECURE=1`: no editor, no shell command from it). `LESS=` drops the options of your login shell, and `-U` shows control characters, so a colour code or a carriage return cannot hide text. The panel keeps the hashes of the packet's blocks at that moment, in memory only: a later `Launch` sends the hash of what you read, so a packet changed after you opened it is refused until you open it again.
 - `Launch` has the tools and accounts of the start menu, for Claude Code, Codex and Antigravity only. The new tab runs `agent-run.sh <tool> --packet <file> <n> <hash>`, in the workspace of the lead (else the selected one). `<hash>` is the hash of the prompt when you opened the packet, else when the watcher listed the card: if the file changed since then, `agent-run.sh` refuses, and the card gets the new hash on the next pass.
-- `agent-run.sh` builds the prompt itself, as `lane-start.sh` does: the COMMON block, a blank line, then block `<n>`. It passes the prompt as one argument: `claude "<prompt>"`, `codex "<prompt>"`, `agy -i "<prompt>"`.
+- `agent-run.sh` builds the prompt itself, as `lane-start.sh` does: the COMMON block, a blank line, then block `<n>`. It passes the prompt as one argument: `claude "<prompt>"`, `codex "<prompt>"`, `agy -i "<prompt>"`, `grok "<prompt>"`, `opencode --standalone --prompt "<prompt>"`.
+- A start by hand can add `--model <model>`, then `--effort <effort>` (`low`, `medium`, `high`, `xhigh` or `max`), after `<hash>`. A model has 1 to 64 characters from `A-Z`, `a-z`, `0-9` and `._:/[]-`, and starts with a letter or a digit. OpenCode takes no effort. It has no model flag for this start, so `agent-run.sh` puts the model in `OPENCODE_CONFIG_CONTENT`; when that variable is already set, the start with a model is refused. An installed copy from before this change refuses the two options.
 - `from <lead>` names the live Claude Code session whose Write or Edit call wrote the packet, or the Antigravity session whose `write_file` or `edit_file` call did. A packet written by a script or a shell command reads `from unknown`, and so does one that changed more than 60 seconds after its lead's last write.
 - A launch is recorded in `~/.cache/cmux-agents/launches`, so the card says `launched` and opens its tab on a click.
 
@@ -212,6 +213,7 @@ Rules:
 - `tool` is `claude`, `codex`, `opencode` or `grok`. Antigravity and the extra tools have no profiles.
 - `name` holds `a-z`, `0-9` and `-`, at most 16 characters. `normal` is taken: it means no profile. At most 8 names per tool reach the menu, and the first line for a tool and name wins.
 - The arguments go to the tool before your own, as separate words. No shell reads them, so quotes, `$VAR` and `*` stay literal. A word that starts with `~/` means your home folder.
+- A packet start with `--model` or `--effort` is refused when the profile line already sets the same one.
 - The panel sends only the name, as `AGENT_PROFILE=<name>`. `agent-run.sh` reads the arguments from your file. In a terminal, `AGENT_PROFILE=sandbox agent-run.sh claude` does the same.
 - A session that runs with a profile shows a shield before its name in the panel: `⛨ [api-3f]`. The shield has the colour of the name: a hue of its own would read as a state. The detail lines (`Show Details`) name the profile. The watcher reads the name from `AGENT_PROFILE` in the tool's environment, so a tool that you start with the same flags by hand gets no mark.
 - In a cmux tab, Claude Code starts through cmux's wrapper, which adds its own `--settings` for the session hooks. The wrapper merges your `--settings` file with its hooks (it uses `node` for that), so the panel still sees the session.
@@ -543,7 +545,7 @@ Two scripts:
 
 - `scripts/agents-account-add.sh <tool> <name>` makes the folder `~/.<tool>-<name>` and adds the `account` line. With `--dry-run` it only prints. At the end it prints the one login command; you run it and log in yourself.
 - `scripts/agent-run.sh <tool> [arguments]` chooses the account and starts the tool with your arguments unchanged. `agent-run.sh --which <tool>` prints the name. `AGENT_ACCOUNT=<name>` overrides the rules for one start. `AGENT_PROFILE=<name>` adds the arguments of a start profile. An unknown name or a missing folder is an error, and the tool does not start.
-- `scripts/agent-run.sh <claude|codex|agy> --packet <file> <n> <hash>` starts a worker from block `<n>` of a packet (see "Launch workers from a packet"), with the account rules as above; Antigravity has none.
+- `scripts/agent-run.sh <claude|codex|agy|grok|opencode> --packet <file> <n> <hash> [--model <model>] [--effort <effort>]` starts a worker from block `<n>` of a packet (see "Launch workers from a packet"), with the account rules as above; Antigravity has none.
 
 To use the launcher for every start, add one line to `~/.zshrc` (or `~/.bashrc`) yourself:
 
