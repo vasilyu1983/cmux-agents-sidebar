@@ -1185,20 +1185,21 @@ try:
 
     stub_dir = os.path.join(pk_box, "bin")
     os.makedirs(stub_dir)
-    for tool in ("claude", "codex", "agy", "opencode"):
+    for tool in ("claude", "codex", "agy", "opencode", "grok"):
         with open(os.path.join(stub_dir, tool), "w") as fh:
-            fh.write('#!/bin/sh\nfor a in "$@"; do printf \'%s\\0\' "$a"; done >"$ARGV_OUT"\n')
+            fh.write('#!/bin/sh\nfor a in "$@"; do printf \'%s\\0\' "$a"; done >"$ARGV_OUT"\n'
+                     'printf \'%s\' "${OPENCODE_CONFIG_CONTENT-unset}" >"$ARGV_OUT.env"\n')
         os.chmod(os.path.join(stub_dir, tool), 0o755)
     run_home = os.path.join(pk_box, "home")
     os.makedirs(run_home)
     argv_out = os.path.join(pk_box, "argv")
     script = os.path.join(here, "..", "scripts", "agent-run.sh")
 
-    def start(*args):
+    def start(*args, **more):
         """(exit code, the arguments the stub tool got or None) of one agent-run.sh run."""
         if os.path.exists(argv_out):
             os.remove(argv_out)
-        env = {"HOME": run_home, "PATH": stub_dir + ":/usr/bin:/bin", "ARGV_OUT": argv_out, "CMUX_SURFACE_ID": pk_tab}
+        env = {"HOME": run_home, "PATH": stub_dir + ":/usr/bin:/bin", "ARGV_OUT": argv_out, "CMUX_SURFACE_ID": pk_tab, **more}
         done = subprocess.run(["/bin/bash", script, *args], env=env, capture_output=True, timeout=20)
         if not os.path.exists(argv_out):
             return done.returncode, None
@@ -1225,7 +1226,7 @@ try:
                start("claude", "--packet", "/private/tmp/claude/../claude/session-prompts-" + pk_slug + ".md", "1", h1),
                start("claude", "--packet", pk, "9", h1), start("claude", "--packet", pk, "1;id", h1), start("claude", "--packet", pk, "1"),
                start("claude", "--packet", pk, "1", h1.upper()), start("claude", "--packet", pk, "1", h2),
-               start("opencode", "--packet", pk, "1", h1), start("agy"), start("agy", "--which"),
+               start("gemini", "--packet", pk, "1", h1), start("agy"), start("agy", "--which"),
                start("claude", "--packet", pk_dash, "1", watcher.packet_hash(open(pk_dash, "rb").read(), "1"))]
     check("a wrong path, a link, a missing block, a bad number, a missing or wrong hash, another tool, agy without a packet"
           " and a prompt that starts with - are refused", all(code == 2 and got is None for code, got in refused))
@@ -1237,6 +1238,75 @@ try:
         fh.write("Planted line.\n")
     check("a packet changed after the panel listed it is refused (the listed hash launched it before the change)",
           code_before == 0 and start("claude", "--packet", pk_chg, "1", chg_hash[0]) == (2, None))
+    # A model and an effort: two optional words after the hash, passed on in each tool's own form. Session 2 holds
+    # quotes, "$" and newlines.
+    text = (common + "\n" + evil).encode()
+    model = "vendor/m-1.5:a_b[1m]"
+
+    def argv(tool, *options, **more):
+        code, got = start(tool, "--packet", pk, "2", h2, *options, **more)
+        return got if code == 0 else code
+
+    def words(*args):
+        return [a.encode() for a in args]
+
+    def seen_config():
+        with open(argv_out + ".env") as fh:
+            return fh.read()
+
+    for tool, alone, model_words, effort_words in (
+            ("claude", [], ["--model", model], ["--effort", "xhigh"]),
+            ("codex", [], ["-m", model], ["-c", "model_reasoning_effort=xhigh"]),
+            ("agy", ["-i"], ["--model", model], ["--effort", "xhigh"]),
+            ("grok", [], ["-m", model], ["--reasoning-effort", "xhigh"])):
+        tail = words(*alone) + [text]
+        check(f"{tool}: a 4-argument packet start adds no word", argv(tool) == tail)
+        check(f"{tool}: a model goes before the prompt", argv(tool, "--model", model) == words(*model_words) + tail)
+        check(f"{tool}: an effort goes before the prompt", argv(tool, "--effort", "xhigh") == words(*effort_words) + tail)
+        check(f"{tool}: a model and an effort go before the prompt",
+              argv(tool, "--model", model, "--effort", "xhigh") == words(*model_words, *effort_words) + tail)
+    opencode = words("--standalone", "--prompt") + [text]
+    check("opencode gets --standalone --prompt and no config of its own", argv("opencode") == opencode and seen_config() == "unset")
+    check("opencode gets the model in OPENCODE_CONFIG_CONTENT, not as a flag",
+          argv("opencode", "--model", model) == opencode and json.loads(seen_config()) == {"model": model})
+    check("a set OPENCODE_CONFIG_CONTENT passes on without a model",
+          argv("opencode", OPENCODE_CONFIG_CONTENT="{}") == opencode and seen_config() == "{}")
+    check("a set OPENCODE_CONFIG_CONTENT refuses a model, it is not overwritten",
+          all(argv("opencode", "--model", model, OPENCODE_CONFIG_CONTENT=value) == 2 for value in ("{}", "")))
+    check("each effort level is accepted", all(argv("claude", "--effort", e) == words("--effort", e) + [text]
+                                               for e in ("low", "medium", "high", "xhigh", "max")))
+    check("a model of 64 characters is accepted", argv("claude", "--model", "a" * 64) == words("--model", "a" * 64) + [text])
+    for name, options in (
+            ("an unknown option", ["--yolo", "x"]), ("a stray word", ["extra"]), ("the wrong order", ["--effort", "low", "--model", "m"]),
+            ("a model with no value", ["--model"]), ("an effort with no value", ["--effort"]), ("an empty model", ["--model", ""]),
+            ("an empty effort", ["--effort", ""]), ("a repeated model", ["--model", "a", "--model", "b"]),
+            ("a repeated effort", ["--effort", "low", "--effort", "low"]), ("a model that starts with -", ["--model", "-x"]),
+            ("a model with a space", ["--model", "a b"]), ("a model with a quote", ["--model", 'a"b']),
+            ("a model with a backslash", ["--model", "a\\b"]), ("a model with a newline", ["--model", "a\nb"]),
+            ("a model of 65 characters", ["--model", "a" * 65]), ("an unknown effort", ["--effort", "ultra"])):
+        check(name + " is refused", all(argv(tool, *options) == 2 for tool in ("claude", "codex", "agy", "grok", "opencode")))
+    check("opencode takes no effort", argv("opencode", "--effort", "low") == 2 and argv("opencode", "--model", "m", "--effort", "low") == 2)
+
+    # A profile that already sets a model or an effort: the launch must not ask for the same one.
+    profiles = os.path.join(run_home, ".config", "cmux", "agents-profiles")
+    for tool, kind, given in (
+            ("claude", "model", "--model x"), ("claude", "model", "--model=x"), ("claude", "effort", "--effort low"),
+            ("claude", "effort", "--effort=low"), ("codex", "model", "-m x"), ("codex", "model", "-mx"), ("codex", "model", "--model=x"),
+            ("codex", "model", "-c model=x"), ("codex", "model", "--config=model=x"), ("codex", "effort", "-c model_reasoning_effort=low"),
+            ("codex", "effort", "-cmodel_reasoning_effort=low"), ("agy", "model", "--model x"), ("agy", "effort", "--effort low"),
+            ("grok", "model", "-m x"), ("grok", "effort", "--reasoning-effort low"), ("grok", "effort", "--effort=low"),
+            ("opencode", "model", "-m x"), ("opencode", "model", "--model x")):
+        write(profiles, f"profile {tool} p {given}\n")
+        value = "m" if kind == "model" else "high"
+        check(f"{tool}: a profile with '{given}' refuses --{kind}", argv(tool, "--" + kind, value, AGENT_PROFILE="p") == 2)
+    write(profiles, "profile claude p --model x\nprofile codex p --sandbox read-only\n")
+    check("profile words come first, then the launch options",
+          argv("codex", "--model", "m", AGENT_PROFILE="p") == words("--sandbox", "read-only", "-m", "m") + [text])
+    check("a profile model with no launch model, or with an effort only, is kept",
+          argv("claude", AGENT_PROFILE="p") == words("--model", "x") + [text]
+          and argv("claude", "--effort", "low", AGENT_PROFILE="p") == words("--model", "x", "--effort", "low") + [text])
+    os.remove(profiles)
+
     # report-send.sh: the panel's "Paste report into <lead>". Stub cmux and pbcopy on PATH save what they get. The
     # report holds shell characters: they must reach cmux or pbcopy unchanged, and never run.
     rs_home = os.path.join(pk_box, "rs-home")
