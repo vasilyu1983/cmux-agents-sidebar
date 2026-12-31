@@ -673,8 +673,8 @@ const view = computed(() => {
       // so the row shows which session it is, not only "Claude".
       const tab = tabOf(w, a);
       const tabTitle = tab?.title ?? "";
-      // One row per tab (onePerTab). Ended shows them all.
-      if (a.status !== "ended" && !showEnded() && !winners.has(a)) continue;
+      // One live row per tab (onePerTab), even when Ended is on: cmux can keep stale non-ended records for one tab.
+      if (a.status !== "ended" && !winners.has(a)) continue;
       // An ended session in a tab that still hosts a live one is a helper run or an earlier session of that tab
       //. It shows only with the Ended toggle.
       const liveInTab = (w.agents ?? []).some((b) => b !== a && b.status !== "ended" && b.panelId === a.panelId);
