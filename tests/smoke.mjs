@@ -44,7 +44,7 @@ const HOME = ["", "Users", "demo"].join("/"); // built from parts: the panel onl
 const T = (n) => "AAAAAAAA-0000-0000-0000-00000000000" + n; // tab ids: 36 characters, as cmux reports them
 const apiDescription = [
   "api",
-  "lead-1: opus · acct work · ctx 83% · $1.20 · waits permission · next you push the branch · comp 3 · ahead 2 · dup"
+  "lead-1: opus · acct work · ctx 83% · $1.20 · waits permission · next you push the branch · comp 12 · ahead 2 · dup"
     + " · prompt fix the login test · screen asks",
   "worker-2: sonnet · cold 5m · next the lead merges · sub 2/7: Review diff; Lint",
   "old-5: sonnet · ctx 12% · tok 420000 · title Release notes",
@@ -154,6 +154,12 @@ const cmuxCalls = () => actions.filter((a) => a.kind === "cmux");
 const helpText = () => reachable().map((n) => (typeof n.props.help === "string" ? n.props.help : "")).filter(Boolean).join("\n");
 const META = "#B4B4BA";
 const ORANGE = "#FF9F0A";
+const subtree = (n) => { const out = []; const walk = (id) => { const x = node(id); if (!x) return; out.push(x); x.children.forEach(walk); }; if (n) walk(n.id); return out; };
+// The card of a session row (the first one, for a name that an earlier run shows too) and the texts in it.
+const cardOf = (name) => withText((t) => t === "[" + name + "]").map(tapTarget).find((n) => n && n.props.cornerRadius === 10);
+const rowText = (name) => subtree(cardOf(name)).map((n) => n.props.text).filter((t) => typeof t === "string");
+// The lines of a row: title, then pills with model, context and cost. A NEEDS YOU card has the need line between them.
+const linesOf = (row) => node(row.children[1]).children.map(node);
 
 // ---------------------------------------------------------------- tiny harness
 let failed = 0;
@@ -229,10 +235,11 @@ check("a row shows 2 pills by priority, then a +N pill that names the rest; a lo
   // The pills are cut to 10 characters, so a row needs little width for them.
   // The lane folder is not an exception, so it has no pill: it is in the detail lines.
   const more = withText((t) => t === "+4");
-  // lead-1 waits, so it shows twice: in the top block and in its workspace. Both rows have the same form.
-  must(more.length === 2, "expected a \"+4\" pill on both rows of lead-1, got " + more.length);
-  must(more[0].props.help === "↑2 · dup · ⟳3 · work", "help of +4 is " + JSON.stringify(more[0].props.help));
-  for (const t of ["83%", "→ you"]) must(withText((x) => x === t).length > 0, "pill " + t + " not shown");
+  // lead-1 waits, so it is a card outside its workspace: the first pill names the workspace.
+  must(more.length === 1, "expected one \"+4\" pill, on the card of lead-1, got " + more.length);
+  must(more[0].props.help === "↑2 · dup · ⟳12 · work", "help of +4 is " + JSON.stringify(more[0].props.help));
+  const shown = subtree(cardOf("lead-1")).filter((n) => n.props.cornerRadius === 4 && n.props.text).map((n) => n.props.text);
+  must(JSON.stringify(shown) === JSON.stringify(["api", "83%", "+4"]), "the card pills are " + JSON.stringify(shown));
   const pills = reachable().filter((n) => n.props.cornerRadius === 4 && typeof n.props.text === "string");
   must(pills.length > 0 && pills.every((n) => n.props.text.length <= 10), "a pill is longer than 10 characters: " + pills.map((n) => n.props.text).filter((t) => t.length > 10).join(", "));
 });
@@ -250,27 +257,30 @@ check("an earlier ended run in a tab does not take the data or the focus of the 
   // Tab 1 hosts lead-1 (live, focused, $1.20, 83%) and an ended run. Only the live one may show that data.
   // Two earlier runs ended in that tab: they share one row, which gives their count.
   must(withText((t) => t === "2 earlier runs in this tab").length === 1, "the earlier runs of a tab do not share one row with their count");
-  must(withText((t) => t === "$1.20").length === 2, "the cost of lead-1 shows on its earlier run too");
-  must(withText((t) => t === "83%").length === 2, "the context pill of lead-1 shows on its earlier run too");
-  must(withText((t) => t === "→ you").length === 2, "the your-turn pill of lead-1 shows on its earlier run too");
+  must(withText((t) => t === "$1.20").length === 1, "the cost of lead-1 shows on its earlier run too");
+  must(withText((t) => t === "83%").length === 1, "the context pill of lead-1 shows on its earlier run too");
+  must(withText((t) => t === "asked").length === 1, "the ask of lead-1 shows on its earlier run too");
 });
-check("a waiting session shows in the top block and in its workspace, in the same two-line form", () => {
-  // A third row with this name is the earlier run in the same tab; the Ended toggle is on.
-  must(withText((t) => t === "[lead-1]").length === 3, "lead-1 is not shown twice, plus its earlier run");
-  // The second line: the state word, then why it waits, in orange.
-  const why = withText((t) => t === "asked · permission");
-  must(why.length === 2 && why.every((n) => n.props.color === ORANGE && n.props.font === 11), "no orange \"asked · permission\" on both rows");
+check("a waiting session has one place, the top block, and its workspace band says how many stand above", () => {
+  // The second row with this name is the earlier run in the same tab; the Ended toggle is on.
+  must(withText((t) => t === "[lead-1]").length === 2, "lead-1 does not show once, plus its earlier run");
+  must(withText((t) => t === "4 · 1 above").length === 1, "the api band does not say that one of its 4 sessions stands above");
+  const tag = withText((t) => t === "asked");
+  must(tag.length === 1 && tag[0].props.color === ORANGE && tag[0].props.font === 11, "no orange \"asked\" on the card");
   must(reachable().some((n) => n.props.borderColor === "#FF9F0A73"), "no orange border on the waiting card");
 });
-// The copy in the NEEDS YOU block is a card: a third line says how long it waited and the owner's step, so the
-// wait is seen without the details; the row in its workspace stays two lines.
+// A session in NEEDS YOU is a card: a line between the two others says why it waits and where to answer, and the time
+// column says for how long, so both are seen without the details.
 check("a NEEDS YOU card shows the wait and the step; from 10 minutes it says no auto-approve", () => {
-  const line = () => withText((t) => t.startsWith("waiting "));
-  must(line().length === 1 && line()[0].props.text === "waiting 5m · allow or deny in its tab", "no card line: " + line().map((n) => n.props.text).join(" | "));
-  must(line()[0].props.color === META && line()[0].props.help === "waiting 5m · allow or deny in its tab", "the card line is not quiet or has no full text on hover");
+  const line = () => withText((t) => t.includes(" in its tab"));
+  const why = "permission · allow or deny in its tab";
+  const waited = (t) => subtree(cardOf("lead-1")).filter((n) => n.props.text === t && n.props.color === ORANGE).length === 1;
+  must(line().length === 1 && line()[0].props.text === why, "no card line: " + line().map((n) => n.props.text).join(" | "));
+  must(line()[0].props.color === "#D1D1D6" && line()[0].props.help === why && line()[0].props.lineLimit === 2, "the card line is orange too soon, has one line or has no full text on hover");
+  must(waited("5m"), "the time column of the card does not say 5m in orange");
   must(!textOf().includes("no auto-approve"), "the cue shows before 10 minutes");
   ctx.__setData("clock", JSON.stringify({ epoch: EPOCH + 300 }));
-  must(line().length === 1 && line()[0].props.text === "waiting 10m · no auto-approve · allow or deny in its tab" && line()[0].props.color === ORANGE, "no orange cue at 10 minutes");
+  must(line().length === 1 && line()[0].props.text === why + " · no auto-approve" && line()[0].props.color === ORANGE && waited("10m"), "no orange cue at 10 minutes");
   ctx.__setData("clock", JSON.stringify({ epoch: EPOCH }));
   // The NEEDS YOU section of the view by state shows the same card.
   tap(withText((t) => t === "By state")[0]);
@@ -295,9 +305,10 @@ check("workspace bands take the workspace colour; the selected one is stronger",
   // The band name takes the workspace colour, and a bright colour stays as it is.
   must(withText((t) => t === "api").some((n) => n.props.color === "#9fadba" && n.props.weight === "bold"), "the api band name is not in its colour");
   // The count stands first and the cost last, so "4 team Opus" cannot read as a model "Opus 4".
+  const count = "4 · 1 above";
   const costNode = withText((t) => t === "$1")[0];
   const bandTexts = costNode ? parentOf(costNode.id).children.map(node).filter((m) => m && m.props.text).map((m) => m.props.text) : [];
-  must(bandTexts.indexOf("4") >= 0 && bandTexts.indexOf("4") < bandTexts.indexOf("$1"), "the api band does not show its count 4 before its cost $1: " + bandTexts.join(" | "));
+  must(bandTexts.indexOf(count) >= 0 && bandTexts.indexOf(count) < bandTexts.indexOf("$1"), "the api band does not show its count 4 before its cost $1: " + bandTexts.join(" | "));
   must(reachable().some((n) => n.props.size === 6 && n.props.fill === "#BF5AF2"), "no unread dot on the api band");
   must(!reachable().some((n) => n.props.size === 5), "session dots show on an open band");
   must(reachable().some((n) => n.props.fill === "#7f7f7f40" && n.props.height === 1), "no hairline on the NEEDS YOU section");
@@ -351,25 +362,15 @@ check("a row shows no token count: it is in the detail lines, so the next step h
   must(figures.length === 0, "a token figure shows on a row: " + JSON.stringify(figures));
   must(withText((t) => t === "12%").length >= 1 && withText((t) => t === "37%").length >= 1, "a context share left the rows");
 });
-check("a row whose next step is the reader's has an orange dot, and no orange fill: it asks, it is not blocked", () => {
-  const subtree = (n) => { const out = []; const walk = (id) => { const x = node(id); if (!x) return; out.push(x); x.children.forEach(walk); }; walk(n.id); return out; };
-  // Pill, chip and dot say the same thing in one colour; the fill stays for a session that waits on a prompt.
-  const card = reachable().filter((n) => n.props.cornerRadius === 10).find((n) => subtree(n).some((x) => x.props.text === "\u2192 you"));
-  must(card, "no row with a your-turn pill in the list");
-  must(card.props.background !== "#FF9F0A26", "a your-turn row has the fill of a blocked session");
-  const marks = subtree(card).filter((n) => n.props.size === 7);
-  must(marks.length === 1 && marks[0].props.fill === "#FF9F0A", "the dot of a your-turn row is not orange: " + JSON.stringify(marks.map((n) => n.props.fill)));
-});
 check("the two parts of a title sit directly in the row and rank above the gap", () => {
   const name = withText((t) => t === "[lead-1]")[0];
   must(name && name.props.layoutPriority === 3, "the name has no priority over the gap");
 });
-check("render shows the waiting reason, context share and your-turn mark", () => {
-  mustContain(rendered, "permission");
+check("render shows the waiting reason and the context share", () => {
+  mustContain(rendered, "permission · allow or deny in its tab");
   mustContain(rendered, "83%");
-  mustContain(rendered, "→ you");
 });
-check("every session row has the same two lines, whatever its state", () => {
+check("every session row has the same two lines, whatever its state; a card has one more, between them", () => {
   // A row must not change its height when its state changes, or the list jumps under the pointer.
   const rows = reachable().filter((n) => n.props.cornerRadius === 10 && n.props.borderWidth === 1);
   must(rows.length >= 6 && rows.every((n) => {
@@ -378,12 +379,14 @@ check("every session row has the same two lines, whatever its state", () => {
     const line = node(gutter.children[0]);
     return gutter.props.width === 13 && line.props.minHeight === 42 && line.props.opacity === 0.35 && text.props.paddingVertical === 4;
   }), "a session row has another form");
-  const seconds = rows.map((n) => node(node(n.children[1]).children[1])).filter((n) => n.props.minHeight === 16 && !n.props.paddingLeading);
+  const seconds = rows.map((n) => linesOf(n).at(-1)).filter((n) => n.props.minHeight === 16 && !n.props.paddingLeading);
   must(seconds.length === rows.length, "second lines: " + seconds.length + " for " + rows.length + " rows");
+  const cards = rows.filter((n) => linesOf(n).length === 3);
+  must(cards.length === 1 && cards[0].id === cardOf("lead-1").id && rows.every((n) => linesOf(n).length <= 3), "a row other than the one card has a third line");
 });
 check("render shows the cold-cache mark of the idle session", () => mustContain(rendered, "❄5m"));
 check("render shows the account of a session and of a tab named in @accts", () => {
-  mustContain(helpText(), "⟳3 · work");  // lead-1: the account pill is behind its "+N" pill
+  mustContain(helpText(), "⟳12 · work");  // lead-1: the account pill is behind its "+N" pill
   must(withText((t) => t === "personal").some((n) => n.props.cornerRadius === 4), "no account pill \"personal\" on a row");
   // helper-6 is a one-line row with no tool pill: its @accts account shows in the account chip count.
   // A chip holds its label and its count as two texts.
@@ -501,7 +504,7 @@ check("the Show details menu item opens the detail lines of its row", () => {
   must(!textOf().includes("duplicate"), "lead-1 details already open");
   tap(item());
   mustContain(textOf(), "duplicate");
-  // lead-1 compacted 3 times: its ⟳3 pill has the count, so the problem line gives only the advice.
+  // lead-1 compacted 12 times: its ⟳12 pill has the count, so the problem line gives only the advice.
   mustContain(textOf(), "compacted often: start a fresh session");
   must(item().props.text === "Hide Details", "the item did not change to Hide details");
   const open = withText((t) => t === "⌄");
@@ -584,11 +587,8 @@ check("the state button groups the rows into sections by state, and a second cli
   tap(withText((t) => t === "Sessions")[0]);
   must(!textOf().includes("RUNNING"), "the sections stayed after the click on Sessions");
 });
-check("a row carries its marks as pills: account, your-turn mark and compaction count", () => {
-  const all = textOf();
-  mustContain(helpText(), "⟳3 · work");  // past the second pill: named by "+N"
-  mustContain(all, "→ you");
-  mustContain(helpText(), "⟳3");
+check("a row carries its marks as pills: account and compaction count", () => {
+  mustContain(helpText(), "⟳12 · work");  // past the second pill: named by "+N"
 });
 check("the menus hold no item that does nothing or repeats a click", () => {
   // A click on a row goes to the session; a session with no PR has no PR item; fold-all lives beside the search.
@@ -887,10 +887,6 @@ const newData = (focus, seen) => [{
   agents: NAMES.map((n, i) => agent(n, N(i + 1), n === "h-seen" ? seen : STATES[n], "claude")),
   prs: [],
 }];
-const subtree = (n) => { const out = []; const walk = (id) => { const x = node(id); if (!x) return; out.push(x); x.children.forEach(walk); }; if (n) walk(n.id); return out; };
-// The card of a session row (the first one, for a row that also shows in NEEDS YOU) and the texts in it.
-const cardOf = (name) => withText((t) => t === "[" + name + "]").map(tapTarget).find((n) => n && n.props.cornerRadius === 10);
-const rowText = (name) => subtree(cardOf(name)).map((n) => n.props.text).filter((t) => typeof t === "string");
 const lastAt = (name) => reachable().map((n) => n.props.text).lastIndexOf("[" + name + "]");
 const YELLOW = "#FFD60A";
 
@@ -919,7 +915,7 @@ check("a session on its agents is not in NEEDS YOU and shows \"agents running\";
   must(withText((t) => t === "[h-agents]").length === 1, "h-agents shows in the NEEDS YOU block");
   must(rowText("h-agents").some((t) => t === "agents running"), "h-agents does not show \"agents running\": " + rowText("h-agents").join(" | "));
   must(cardOf("h-agents").props.background !== "#FF9F0A26", "h-agents has the orange fill of an ask");
-  must(withText((t) => t === "[h-ask]").length === 2 && rowText("h-ask").includes("asked · permission prompt"), "the permission ask with a running subagent left NEEDS YOU");
+  must(withText((t) => t === "[h-ask]").length === 1 && rowText("h-ask").includes("asked") && rowText("h-ask").includes("permission prompt · allow or deny in its tab"), "the permission ask with a running subagent left NEEDS YOU");
   must(withText((t) => t === "1 need you").length === 1 && withText((t) => t === "2 need you").length === 0, "the head count still counts h-agents");
   const head = withText((t) => t === "NEEDS YOU")[0];
   must(head && parentOf(head.id).children.map(node).some((n) => n?.props.text === "1"), "the NEEDS YOU block does not count 1");
@@ -951,13 +947,13 @@ check("the detail lines name each health field in full; a bad value adds no line
 });
 check("rows keep their height and their columns with and without the new fields", () => {
   const rows = reachable().filter((n) => n.props.cornerRadius === 10 && n.props.borderWidth === 1);
-  must(rows.length === 9 && rows.every((n) => {
+  must(rows.length === 8 && rows.every((n) => {
     // The left column is 13 pt wide: the group line (42 pt at least) with the status dot on it. Then the text.
     const [gutter, text] = n.children.map(node);
     const line = node(gutter.children[0]);
     return gutter.props.width === 13 && line.props.minHeight === 42 && line.props.opacity === 0.35 && text.props.paddingVertical === 4;
   }), "a session row has another form");
-  const seconds = rows.map((n) => node(node(n.children[1]).children[1])).filter((n) => n.props.minHeight === 16 && !n.props.paddingLeading);
+  const seconds = rows.map((n) => linesOf(n).at(-1)).filter((n) => n.props.minHeight === 16 && !n.props.paddingLeading);
   must(seconds.length === rows.length, "second lines: " + seconds.length + " for " + rows.length + " rows");
   const widths = (w) => reachable().filter((n) => n.props.width === w).length;
   must(widths(27) === rows.length && widths(49) === rows.length, "the context and cost columns are not on every row");
@@ -994,20 +990,20 @@ const kidsData = (nowaitReason) => [{
 }];
 check("an ask with no wait reason yet, or a menu on the screen, counts even while a subagent runs", () => {
   ctx.__setData("workspaces", JSON.stringify(kidsData(false)));
-  must(withText((t) => t === "[k-nowait]").length === 2 && withText((t) => t === "[k-screen]").length === 2, "an ask with a running subagent left NEEDS YOU");
+  for (const n of ["k-nowait", "k-screen"]) must(withText((t) => t === "[" + n + "]").length === 1 && linesOf(cardOf(n)).length === 3 && rowText(n).includes("asked"), n + ", an ask with a running subagent, left NEEDS YOU");
   must(withText((t) => t === "2 need you").length === 1, "the head count does not count both asks");
   must(rowText("k-idle").includes("agents running"), "the idle session with a running subagent does not show \"agents running\": " + rowText("k-idle").join(" | "));
 });
 // Every NEEDS YOU card says why and since when; what the panel does not know yet, it says it does not know.
 check("a NEEDS YOU card with no wait reason or no start time says so", () => {
-  const cards = () => withText((t) => / in its tab$/.test(t)).map((n) => n.props.text);
+  const cards = () => withText((t) => / in its tab/.test(t)).map((n) => n.props.text);
   ctx.__setData("workspaces", JSON.stringify(kidsData(false)));
-  must(cards().includes("waiting 5m · reason not read yet · answer in its tab") && cards().includes("waiting 5m · answer in its tab"),
+  must(cards().includes("reason not read yet · answer in its tab") && cards().includes("input · answer in its tab"),
     "no reason fallback on the ask without a reason, or one on the ask with a reason: " + cards().join(" | "));
   const timeless = kidsData(false);
   timeless[0].agents[0] = agent("k-nowait", K(1), "needs_input", "claude", { sinceEpoch: 0, lastActivityAt: 0 });
   ctx.__setData("workspaces", JSON.stringify(timeless));
-  must(cards().includes("wait time not known · reason not read yet · answer in its tab"), "no time fallback: " + cards().join(" | "));
+  must(cards().includes("reason not read yet · answer in its tab · wait time not known"), "no time fallback: " + cards().join(" | "));
 });
 check("when the plain reason arrives, the ask becomes a wait on its agents and its turn end is not seen", () => {
   ctx.__setData("workspaces", JSON.stringify(kidsData(true)));
@@ -1033,11 +1029,14 @@ const ownerData = (over = {}) => {
     prs: [],
   }];
 };
+const isCard = (n) => linesOf(cardOf(n)).length === 3;
 check("NEEDS YOU holds a dialog wait and a \"Next: you ...\" wait, longest wait first, each with one tag", () => {
   ctx.__setData("workspaces", JSON.stringify(ownerData()));
-  for (const n of ["e-ask", "e-run", "e-cut", "e-decide"]) must(withText((t) => t === "[" + n + "]").length === 2, n + " is not in NEEDS YOU and in its group");
+  for (const n of ["e-ask", "e-run", "e-cut", "e-decide", "e-kids", "e-lead"]) must(withText((t) => t === "[" + n + "]").length === 1, n + " does not show once");
+  for (const n of ["e-ask", "e-run", "e-cut", "e-decide"]) must(isCard(n), n + " is not a card of NEEDS YOU");
   // Subagents still run: it waits on them first. A step for the lead is not the owner's.
-  for (const n of ["e-kids", "e-lead"]) must(withText((t) => t === "[" + n + "]").length === 1, n + " shows in NEEDS YOU");
+  for (const n of ["e-kids", "e-lead"]) must(!isCard(n), n + " shows in NEEDS YOU");
+  must(withText((t) => t === "6 · 4 above").length === 1, "the band does not say that 4 of its 6 sessions stand above");
   const first = (n) => reachable().map((x) => x.props.text).indexOf("[" + n + "]");
   must(first("e-run") < first("e-cut") && first("e-cut") < first("e-ask") && first("e-ask") < first("e-decide"),
     "NEEDS YOU is not sorted by wait: " + ["e-run", "e-cut", "e-ask", "e-decide"].map(first).join(" "));
@@ -1046,7 +1045,18 @@ check("NEEDS YOU holds a dialog wait and a \"Next: you ...\" wait, longest wait 
   for (const [n, t] of [["e-ask", "asked"], ["e-run", "run"], ["e-cut", "run"], ["e-decide", "decide"]]) {
     must(tagOf(n).includes(t), n + " has no tag " + t + ": " + tagOf(n).join(" | "));
   }
-  must(rowText("e-run").includes("waiting 20m"), "the step card does not say how long it waited: " + rowText("e-run").join(" | "));
+  must(rowText("e-run").includes("20m"), "the step card does not say how long it waited: " + rowText("e-run").join(" | "));
+  // The step stands on the card in full: two lines at most, without "you" and without the verb that the tag says.
+  for (const [n, t] of [["e-run", "the merge command"], ["e-cut", "paste the deploy line"], ["e-decide", "approve, then run the deploy"]]) {
+    const step = subtree(cardOf(n)).filter((x) => x.props.text === t);
+    must(step.length === 1 && step[0].props.lineLimit === 2 && step[0].props.help === t, n + " does not show its step once, in two lines at most: " + rowText(n).join(" | "));
+  }
+});
+check("a step that is the owner's has an orange dot, and no orange fill: it asks, it is not blocked", () => {
+  // Card, chip and dot say the same thing in one colour; the fill stays for a session that waits on a prompt.
+  must(cardOf("e-run").props.background !== "#FF9F0A26" && cardOf("e-ask").props.background === "#FF9F0A26", "the fill does not tell a step from a prompt");
+  const marks = subtree(cardOf("e-run")).filter((n) => n.props.size === 7);
+  must(marks.length === 1 && marks[0].props.fill === ORANGE, "the dot of a step for the owner is not orange: " + JSON.stringify(marks.map((n) => n.props.fill)));
 });
 check("a run card copies its exact command and runs nothing; a cut step without one has no Copy", () => {
   const copy = (n) => subtree(cardOf(n)).filter((x) => x.props.text === "Copy");
@@ -1081,6 +1091,94 @@ check("the view by state shows a step for the owner in NEEDS YOU only; a card th
   // A line end inside the command would run it on paste: no Copy then.
   ctx.__setData("workspaces", JSON.stringify(ownerData({ "e-run": "next you run the merge command · cmd gh pr merge 7\nrm -rf x" })));
   must(subtree(cardOf("e-run")).filter((x) => x.props.text === "Copy").length === 0, "a command with a line end has a Copy button");
+  ctx.__setData("workspaces", JSON.stringify(workspaces));
+});
+// The owner answers most steps within an hour. The few waits of more than a day stood on top, as the longest wait is first.
+const DAY = 86400;
+const oldWaits = (over = {}) => { const d = ownerData(over); for (const a of d[0].agents) { if (a.id === "e-run") a.lastActivityAt = EPOCH - 4 * DAY; if (a.id === "e-cut") a.lastActivityAt = EPOCH - DAY - 60; } return d; };
+check("a wait of more than a day leaves the cards for one line, stays in its group, and is a card again on a click, a filter or a search", () => {
+  ctx.__setData("workspaces", JSON.stringify(oldWaits()));
+  const line = () => withText((t) => t === "2 older than a day");
+  const once = () => ["e-ask", "e-decide", "e-run", "e-cut"].every((n) => withText((t) => t === "[" + n + "]").length === 1);
+  must(line().length === 1 && once(), "no line for the 2 old waits, or a session shows twice or not at all");
+  must(isCard("e-ask") && isCard("e-decide") && !isCard("e-run") && !isCard("e-cut"), "an old wait is still a card, or a new one is not");
+  must(withText((t) => t === "4 need you").length === 1 && withText((t) => t === "6 · 2 above").length === 1, "the head does not count the old waits, or the band counts them as above");
+  tap(tapTarget(line()[0]));
+  must(line().length === 1 && once() && isCard("e-run") && isCard("e-cut") && withText((t) => t === "6 · 4 above").length === 1, "a click did not open the old waits");
+  must(rowText("e-run").includes("4d") && rowText("e-cut").includes("1d"), "an old card does not give its wait in days");
+  tap(tapTarget(line()[0]));
+  must(!isCard("e-run") && once(), "a second click did not close them");
+  tap(withText((t) => t === "4 need you")[0]);
+  must(line().length === 0 && once() && isCard("e-run"), "the needs filter leaves an old wait behind the line");
+  tap(withText((t) => t === "4 need you")[0]);
+  const field = reachable().find((n) => n.type === "textfield" && n.props.placeholder === "Search agents");
+  ctx.__dispatch(field.id, "edit", JSON.stringify({ text: "e-run" }));
+  must(line().length === 0 && withText((t) => t === "[e-run]").length === 1, "a search does not find an old wait");
+  ctx.__dispatch(field.id, "edit", JSON.stringify({ text: "" }));
+  // Just under a day is not older than a day.
+  const d = oldWaits();
+  for (const a of d[0].agents) if (a.id === "e-cut") a.lastActivityAt = EPOCH - DAY + 60;
+  ctx.__setData("workspaces", JSON.stringify(d));
+  must(withText((t) => t === "1 older than a day").length === 1 && isCard("e-cut"), "a wait of less than a day counts as older than a day");
+});
+check("details and subagents open under a card, and a session that waits and has a pin shows once", () => {
+  ctx.__setData("workspaces", JSON.stringify(ownerData({ "e-ask": "waits permission prompt · sub 1/2: Lint rules" })));
+  tap(subtree(cardOf("e-ask")).find((n) => n.props.text === "›"));
+  mustContain(textOf(), "Needs input for 5m");
+  tap(subtree(cardOf("e-ask")).find((n) => /^▸\d/.test(n.props.text ?? "")));
+  mustContain(textOf(), "Lint rules");
+  tap(subtree(cardOf("e-ask")).find((n) => /^▾\d/.test(n.props.text ?? "")));
+  tap(subtree(cardOf("e-ask")).find((n) => n.props.text === "⌄"));
+  const d = ownerData();
+  d[0].description += " | @pin: e-run";
+  ctx.__setData("workspaces", JSON.stringify(d));
+  must(withText((t) => t === "[e-run]").length === 1 && isCard("e-run") && withText((t) => t === "PINNED").length === 0, "a pinned session that waits is not in NEEDS YOU only");
+});
+check("the word that the last reply starts with is a pill after the turn ended, never while it works, and never the model", () => {
+  const said = (...words) => ctx.__setData("workspaces", JSON.stringify([{
+    id: "ws-said", title: "ignored", directory: "/work/words", color: "#336699", selected: true, unread: 0,
+    description: ["/work/words", "@home: " + HOME, ...words.map((x, i) => "s-" + i + ": sonnet · said " + x)].join(" | "),
+    tabs: words.map((x, i) => tab(i + 1, "[s-" + i + "] t", { id: E(i + 1) })),
+    agents: words.map((x, i) => agent("s-" + i, E(i + 1), i === 3 ? "working" : "idle", "claude")), prs: [],
+  }]));
+  said("done", "not done", "blocked", "done", "hello");
+  const pill = (n) => subtree(cardOf(n)).filter((x) => x.props.cornerRadius === 4 && x.props.text).map((x) => [x.props.text, x.props.color]);
+  must(JSON.stringify([0, 1, 2, 3, 4].map((i) => pill("s-" + i))) === JSON.stringify([[["done", "#30D158"]], [["not done", YELLOW]], [["blocked", YELLOW]], [], []]),
+    "pills: " + JSON.stringify([0, 1, 2, 3, 4].map((i) => pill("s-" + i))));
+  must(withText((t) => /hello|^said/.test(t)).length === 0, "a word that is no state shows, or stands as the model");
+});
+check("the compaction pill shows from 10; below it the details give the count and no advice", () => {
+  const data = (n) => JSON.stringify([{ id: "ws-comp", title: "ignored", directory: "/work/comp", color: "#336699", selected: true, unread: 0,
+    description: "/work/comp | @home: " + HOME + " | c-1: sonnet · comp " + n, tabs: [tab(1, "[c-1] t", { id: E(9) })], agents: [agent("c-1", E(9), "idle", "claude")], prs: [] }]);
+  ctx.__setData("workspaces", data(9));
+  tap(subtree(cardOf("c-1")).find((n) => n.props.text === "›"));
+  must(withText((t) => /^⟳/.test(t)).length === 0 && withText((t) => t === "9×").length === 1 && !textOf().includes("compacted often"), "9 compactions, which is usual, read as a problem");
+  ctx.__setData("workspaces", data(10));
+  must(withText((t) => t === "⟳10").some((n) => n.props.color === YELLOW), "no yellow pill at 10 compactions");
+  mustContain(textOf(), "compacted often: start a fresh session");
+  tap(subtree(cardOf("c-1")).find((n) => n.props.text === "⌄"));
+});
+check("a title without the host text of the tool; long times in days and hours; no time on a tab that cmux has no record of", () => {
+  ctx.__setData("workspaces", JSON.stringify([{
+    id: "ws-host", title: "ignored", directory: "/work/host", color: "#336699", selected: true, unread: 0,
+    description: ["/work/host", "@home: " + HOME, "t-1: sonnet · title Fix the login form", "t-2: sonnet", E(3) + ": ended · sess not-an-id · dir /tmp/x"].join(" | "),
+    tabs: [tab(1, "[t-1] [my-mac-of-demo] Claude Code", { id: E(1) }), tab(2, "[t-2] [a-b] Review the diff", { id: E(2) }), tab(3, "[t-3 ended] Old work", { id: E(3) })],
+    agents: [agent("t-1", E(1), "working", "claude", { sinceEpoch: EPOCH - 3 * DAY - 15 * 3600 }), agent("t-2", E(2), "idle", "claude")], prs: [],
+  }]));
+  must(withText((t) => t.includes("my-mac-of-demo")).length === 0 && rowText("t-1").includes("Fix the login form"), "the host text shows, or the session title does not replace it: " + rowText("t-1").join(" | "));
+  must(rowText("t-2").includes("[a-b] Review the diff"), "a short part in brackets that the owner wrote was dropped: " + rowText("t-2").join(" | "));
+  must(rowText("t-1").includes("3d 15h"), "87 hours do not read 3d 15h: " + rowText("t-1").join(" | "));
+  must(!rowText("t-3 ended").some((t) => /^\d+[smhd]/.test(t)), "a tab with no record has a time: " + rowText("t-3 ended").join(" | "));
+});
+check("two sessions of one tool with the same id from cmux have a row each, and open their details one at a time", () => {
+  ctx.__setData("workspaces", JSON.stringify([{
+    id: "ws-twin", title: "ignored", directory: "/work/twin", color: "#336699", selected: true, unread: 0, description: "/work/twin | w-1: sonnet · tok 1000 | w-2: sonnet · tok 2000",
+    tabs: [tab(1, "[w-1] t", { id: E(1) }), tab(2, "[w-2] t", { id: E(2) })], agents: [agent("same", E(1), "idle", "claude"), agent("same", E(2), "idle", "claude")], prs: [],
+  }]));
+  must(cardOf("w-1") && cardOf("w-2"), "one of the two has no row");
+  tap(subtree(cardOf("w-1")).find((n) => n.props.text === "›"));
+  must(withText((t) => t === "⌄").length === 1 && withText((t) => t === "›").length === 1, "a click opened the details of both");
+  tap(withText((t) => t === "⌄")[0]);
   ctx.__setData("workspaces", JSON.stringify(workspaces));
 });
 // A workspace that began with no description: label-tabs.py left only its own parts there, so the text starts
@@ -1173,7 +1271,7 @@ check("a row that waits on a permission prompt has no Approve item", () => {
   const approveText = () => withText((t) => /approve/i.test(t.replace(/no auto-approve/g, "")));
   must(approveText().length === 0, "an Approve item shows");
   ctx.__setData("clock", JSON.stringify({ epoch: EPOCH + 600 }));
-  must(withText((t) => t === "waiting 15m · no auto-approve · allow or deny in its tab").length === 1, "no no-auto-approve cue past 10 minutes");
+  must(withText((t) => t === "permission prompt · allow or deny in its tab · no auto-approve").length === 1, "no no-auto-approve cue past 10 minutes");
   must(approveText().length === 0, "an Approve item shows past 10 minutes");
   ctx.__setData("clock", JSON.stringify({ epoch: EPOCH }));
 });
@@ -1408,6 +1506,10 @@ check("a tab whose session has gone shows as an ended row, also with no cmux rec
     tabs: [tab(8, "[gone-8 ended] Ship notes"), tab(9, "[gone-9 ended] Claude Code")],
     agents: [], prs: [],
   }]));
+  // gone-8 has nothing to read and nothing to lose, so the list leaves it out until "ended" is on. It can still be closed.
+  must(withText((t) => t === "[gone-8 ended]" || t === "Ship notes").length === 0, "a safe tab whose folder is gone shows while ended rows are off");
+  must(withText((t) => t === "Close Safe Tabs (1)").length === 1 && parentOf(withText((t) => t === "ended")[0].id).children.map(node).some((n) => n?.props.text === "2"), "the tab that the list leaves out is not counted, or cannot be closed");
+  tap(tapTarget(withText((t) => t === "ended")[0]));
   mustContain(textOf(), "Ship notes");
   must(withText((t) => /gone-9/.test(t)).length >= 1, "the tab with no session id has no row: " + textOf().slice(0, 600));
   for (const m of withText((t) => t === "›")) tap(m);
@@ -1430,6 +1532,7 @@ check("a tab whose session has gone shows as an ended row, also with no cmux rec
   must(copy.length === 2, "the resume and brief lines do not each have a Copy button: " + copy.length);
   tap(copy[0]);
   must(clipboard.includes("cd '~/work/my app' && CLAUDE_CONFIG_DIR=~/.claude-work claude --resume " + SID), "Copy wrote " + JSON.stringify(clipboard.slice(-1)));
+  tap(tapTarget(withText((t) => t === "ended")[0]));
   ctx.__setData("workspaces", JSON.stringify(workspaces));
 });
 
@@ -1476,7 +1579,7 @@ check("Antigravity watcher state overrides stale cmux working status, shows titl
   const texts = reachable().map((n) => n.props?.text).filter(Boolean);
   must(texts.includes("Cosmic Audit"), "generic Terminal title was not replaced by sessTitle: " + texts.join(" | "));
   must(texts.includes("1 idle") && !texts.includes("1 working"), "stale cmux working status was not overridden by state idle: " + texts.join(" | "));
-  must(texts.includes("→ you"), "your-turn pill missing for idle Antigravity session");
+  must(texts.includes("review") && texts.includes("check the diff"), "no card with the step of the idle Antigravity session");
   must(texts.includes("Neon"), "model column missing for Antigravity session");
   const before = cmuxCalls().length;
   const agyButtons = withText((t) => t === "New Antigravity");
@@ -1502,8 +1605,8 @@ check("Antigravity approval highlight, wait timer, Details, counts, resume note,
     agents: [agent("antigravity", B(1), "working", "antigravity"), agent("antigravity", B(2), "working", "antigravity")], prs: [],
   }]));
   let texts = withText(() => true).map((n) => n.props.text);
-  must(texts.includes("NEEDS YOU") && texts.includes("asked · permission: glab"), "waiting agy missing from NEEDS YOU: " + texts.join(" | "));
-  must(texts.some((t) => /waiting 5m .*allow or deny in its tab/.test(t)), "wait timer missing or wrong: " + texts.join(" | "));
+  must(texts.includes("NEEDS YOU") && texts.includes("asked") && texts.includes("permission: glab · allow or deny in its tab"), "waiting agy missing from NEEDS YOU: " + texts.join(" | "));
+  must(rowText("app-aa").includes("5m"), "wait timer missing or wrong: " + rowText("app-aa").join(" | "));
   must(texts.includes("1 need you") && texts.includes("1 working"), "head counts did not reflect agy state needs_input: " + texts.join(" | "));
   must(texts.includes("1/3 · Write tests"), "active steps not shown on working agy row: " + texts.join(" | "));
   must(texts.includes("Antigravity · settings.json"), "Open Config missing Antigravity settings.json");
@@ -1609,8 +1712,8 @@ check("an AACC worker that waits for Start is a NEEDS YOU card, and a tap opens 
   must(shown("2 need you").length === 1, "the head does not count the card: " + withText((t) => t.includes("need you")).map((n) => n.props.text).join(" | "));
   must(shown(TITLE).length === 1 && shown("start").length === 1, "no card: " + textOf());
   const row = tapTarget(shown(TITLE)[0]), under = (n) => [n, ...n.children.map(node).filter(Boolean).flatMap(under)];
-  const line = under(row).find((n) => String(n.props.text ?? "").includes("waiting 5m"));
-  must(line && /^waiting 5m · .*AACC board.* · shop api$/.test(line.props.text) && under(row).some((n) => n.props.text === "codex"), "the card does not say how long, what to do, where and who");
+  const line = under(row).find((n) => String(n.props.text ?? "").includes("AACC board"));
+  must(line?.props.text === "click opens the AACC board · shop api" && ["codex", "5m"].every((t) => under(row).some((n) => n.props.text === t)), "the card does not say how long, what to do, where and who");
   // A gap with the same rank as a text takes half of the line, so the text is cut while the line still has space.
   for (const text of [shown(TITLE)[0], line]) {
     const gaps = [...row.children, ...parentOf(text.id).children].map(node).filter((n) => n?.type === "spacer");
@@ -1631,6 +1734,12 @@ check("an AACC worker that waits for Start is a NEEDS YOU card, and a tap opens 
   tap(shown("2 working")[0]);
   must(shown(TITLE).length === 0, "the working filter shows the card");
   tap(shown("2 working")[0]);
+  // A start that waits for more than a day goes behind the line of the old waits, and opens with them.
+  board(good.replace(String(EPOCH - 300), String(EPOCH - 90000)));
+  must(shown(TITLE).length === 0 && shown("1 older than a day").length === 1 && shown("2 need you").length === 1, "an old start is still a card, or is not counted");
+  tap(tapTarget(shown("1 older than a day")[0]));
+  must(shown(TITLE).length === 1, "a click did not open the old start");
+  tap(tapTarget(shown("1 older than a day")[0]));
   // A malformed item is left out: an extra field, a tool or an id of another form, a title with a mark that the watcher removes.
   for (const bad of [good + "=x", good.replace("codex", "co dex"), good.replace(ID, "../x"), good.replace("Fix", "$(id)"), good.replace(String(EPOCH - 300), "soon")]) {
     board(bad);

@@ -199,7 +199,11 @@ check("a last Codex reply with no Next line gives no field, not an older line",
 write(rollout, turn_line("task_started") + turn_line("task_complete", "Next: you " + "x" * 200))
 watcher.TAILS.clear()
 check("a long Codex Next line is cut to the length of the Claude Code one",
-      watcher.codex_marks({codex: {"TAB1"}}, set()) == {"TAB1": ["next you " + "x" * 66]})
+      watcher.codex_marks({codex: {"TAB1"}}, set()) == {"TAB1": ["next you " + "x" * 105 + "…"]})
+write(rollout, turn_line("task_started") + turn_line("task_complete", "**Not done:** one check is red.\nNext: you run `make check`"))
+watcher.TAILS.clear()
+check("a Codex reply that starts with a state word gives it", watcher.codex_marks({codex: {"TAB1"}}, set())
+      == {"TAB1": ["next you run make check", "cmd make check", "said not done"]})
 write(rollout, turn_line("task_started") + turn_line("task_complete", None))
 watcher.TAILS.clear()
 check("a finished Codex turn with no message gives no field", watcher.codex_marks({codex: {"TAB1"}}, set()) == {})
@@ -222,8 +226,14 @@ check("a Codex turn that goes on from a root turn of the same file gives its Nex
       watcher.codex_marks({codex: {"TAB1"}}, set()) == {"TAB1": ["next you merge it"]})
 # The command of a Next line that names the owner: the first backtick span, whole, for the Copy button.
 long_cmd = "gh pr merge 3 -R sample/repo --merge --delete-branch && git -C ../sample-repo pull --ff-only origin main"
-check("a cmd keeps the first span whole while the step is cut to 70 characters",
-      watcher.next_step(f"Done.\nNext: you run `{long_cmd}`, then `make b`") == (("you run " + long_cmd)[:70], long_cmd))
+# 110 characters are two lines of a card: most steps are shorter, so the owner reads what to do without opening the tab.
+check("a cmd keeps the first span whole while the step is cut to 110 characters, and the cut shows",
+      watcher.next_step(f"Done.\nNext: you run `{long_cmd}`, then `make b`") == (("you run " + long_cmd)[:109] + "…", long_cmd))
+check("a step of 110 characters is whole, with no cut mark", watcher.next_step("Next: you " + "x" * 106)[0] == "you " + "x" * 106)
+# The state word that a reply starts with: the owner asks "done?" often, so the panel shows the answer on the row.
+check("a reply gives its state word only when it starts with one, after markup too",
+      [watcher.reply_state(t) for t in ("**Done:** all merged", "Not done. Two left", "## Blocked: no access", "All done", "Donetsk", "")]
+      == ["done", "not done", "blocked", "", "", ""])
 check("a Next line with no span gives no cmd", watcher.next_step("Next: you merge the PR") == ("you merge the PR", ""))
 check("a span over 300 characters gives no cmd", watcher.next_step("Next: you run `" + "a " * 151 + "`")[1] == "")
 check("a span that looks like a secret gives no cmd",
@@ -368,6 +378,21 @@ with open(mine, "a") as fh:
              + line(type="user", message={"content": [{"type": "text", "text": "try again"}]}))
 watcher.transcript_marks(SID, dot_claude)
 check("a reply with no Next line, or a request after the report, clears it", not_ready and SID not in watcher.READY)
+said = lambda: [m for m in watcher.transcript_marks(SID, dot_claude) if m.startswith("said ")]
+cleared = said()
+with open(mine, "a") as fh:
+    fh.write(line(type="assistant", message={"content": [{"type": "text", "text": "**Not done:** one test is red"}]}))
+check("a Claude Code reply gives its state word, the .seen file keeps it, and a new request clears it",
+      cleared == [] and said() == ["said not done"] and said() == ["said not done"])
+seen_file = os.path.join(cache, SID + ".seen")
+with open(seen_file) as fh:
+    old_form = fh.read().rstrip("\n").split("\t")[:8]
+with open(seen_file, "w") as fh:
+    fh.write("\t".join(old_form) + "\n")
+check("a .seen file from before the state word makes the transcript be read again, so old waits get theirs; nothing counts twice",
+      said() == ["said not done"] and watcher.INSIDE[SID].get("tn") == 5)
+check("a state word never becomes the model of a history row",
+      watcher.hive_agent(["said not done", "Fable 5.2 high"]).get("m") == "Fable 5.2 high")
 check("a report field never becomes the model, so the history rows keep theirs",
       watcher.hive_agent(["report ready", "Fable 5.2 high"]).get("m") == "Fable 5.2 high")
 watcher.REPORTS_FILE = os.path.join(box, "reports")
@@ -891,8 +916,12 @@ aacc_board(watcher.AACC_DB, [
 ], [("b" * 12, '["start_workers"]', "2027-01-01"), ("c" * 12, '["start_workers"]', "2027-01-01"), ("c" * 12, '[]', "2027-01-02"),
     ("d" * 12, '["start_workers"]', "2027-01-01")])
 e2e_tree = {"windows": [{"ref": "workspace:1", "description": "/work", "panes": [
-    {"ref": f"surface:{n}", "id": tab_id(n), "title": f"t{n}"} for n in (1, 2, 3, 4)]}]}
-described = []
+    {"ref": f"surface:{n}", "id": tab_id(n), "title": title} for n, title in (
+        (1, "t1"), (2, "t2"), (3, "t3"), (4, "t4"),
+        # Two tabs of ended sessions whose name is not a derived one ("api-3f"): the label stands twice, and alone.
+        (5, "[notes-work-abcd ended] [notes-work-abcd ended] user@host:~"), (6, "[notes-work-abcd ended]"))]}]}
+write(watcher.TABS_FILE, json.dumps({tab_id(n): ["", "notes-work-abcd", "", ""] for n in (5, 6)}))
+described, renamed = [], []
 class Ran:
     def __init__(self, out=""):
         self.returncode, self.stdout, self.stderr = 0, out, ""
@@ -905,6 +934,8 @@ def fake_run(args):
         return Ran("  ▓  \n┃ type here" if "surface:4" in args else "> ")
     if "set-description" in args:
         described.append(args[-1])
+    if args[:2] == ["cmux", "rename-tab"]:
+        renamed.append((args[3], args[-1]))
     return Ran("{}")
 watcher.run = fake_run
 # The page files sit beside label-tabs.py: a test pass must not write its made-up sessions there.
@@ -947,6 +978,9 @@ check("a whole pass lists the AACC workers that wait for the owner's Start, with
                             f"{'3' * 12}=grok=1800000000=shop api=Grant taken back;"
                             # The board starts workers by itself only for a lead that is still on it.
                             f"{'6' * 12}=codex=1800000000=shop api=Lead put away")
+# Each pass put one more label on such a title: one live title had grown to 43,000 characters.
+check("a whole pass gives an ended tab one label, whatever its name, and leaves a title that is right alone",
+      [r for r in renamed if r[0] in ("surface:5", "surface:6")] == [("surface:5", "[notes-work-abcd ended] user@host:~")])
 check("a whole pass keeps which session leads an AACC card, from the wait command in its tab",
       json.load(open(os.path.join(e2e_home, "starts.json"))).get("aacc") == {"a" * 12: "aaaaaaaa" + SID[8:]})
 check("a whole pass puts the git overlap on both sessions and on the Codex tab",
@@ -1123,7 +1157,12 @@ with open(agy_tr_path, "a") as fh:
     fh.write(json.dumps({"type": "ERROR_MESSAGE", "error": "boom"}) + "\n")
     for _ in range(5):
         fh.write(json.dumps({"type": "GENERIC", "status": "ERROR", "exit_code": 1, "content": "fail"}) + "\n")
+    fh.write(json.dumps({"type": "PLANNER_RESPONSE", "content": "Blocked: no access"}) + "\n")
 tr2 = watcher.agy_transcript(agy_tr_cid, root=agy_full_box)
+with open(agy_tr_path, "a") as fh:
+    fh.write(json.dumps({"type": "USER_INPUT", "content": "<USER_REQUEST>\nretry it\n</USER_REQUEST>"}) + "\n")
+check("an Antigravity reply gives its state word, and a new request clears it",
+      tr2["said"] == "blocked" and watcher.agy_transcript(agy_tr_cid, root=agy_full_box)["said"] == "")
 check("Antigravity incremental transcript appends errors and detects loop >= 5 without double-counting",
       tr2["comp"] == 1 and tr2["inside"]["tn"] == 3 and tr2["err"] == 6 and tr2["loop"] == 5)
 check("hive_agent excludes asked and steps from model",

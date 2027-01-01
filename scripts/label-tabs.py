@@ -157,9 +157,9 @@ AACC_QUEUE = []  # the "@aacc" items: the workers that wait for your Start on th
 AACC_LEADS = {}  # (packet path, block number, prompt hash) -> the name of the session that leads this AACC worker
 REPORTS_FILE = os.path.expanduser("~/.cache/cmux-agents/reports")  # report-send.sh: worker tab, status word, reply id, time
 REPORT_WORDS = ("pasted", "copied", "unsafe-hidden", "unsafe-tag", "unsafe-long", "nolead", "unconfirmed")
-# A worker's report: a reply that starts with "Done", "Not done" or "Blocked" (after markup such as "**") and has a
-# "Next:" line, as the packet's COMMON block asks.
-REPORT_START = re.compile(r"[\s*_`>#-]{0,6}(?:Done|Not done|Blocked)\b")
+# A reply that starts with "Done", "Not done" or "Blocked" (after markup such as "**"): reply_state gives the word. With a
+# "Next:" line it is also a worker's report, as the packet's COMMON block asks.
+REPORT_START = re.compile(r"[\s*_`>#-]{0,6}(Done|Not done|Blocked)\b")
 READY = {}  # session id -> the record id (uuid) of its last reply when that reply is a report
 FOLDERS = {}  # session id -> its start folder, for the setup inventory of its workspace
 CODEX_INSIDE = {}  # tab id -> the tool counts of its Codex session (codex_tools), for the Inside view
@@ -169,7 +169,7 @@ CACHE = None  # cache_load()
 # The brief that a first request names: "You are S8b. Read and follow /path/brief.md".
 BRIEF = re.compile(r"[Rr]ead and follow\s+`?([^\s`'\"]+\.md)\b")
 # The name in an old label, so a tab whose session has gone keeps it: "[api-3f]", "[api-3f !]", "[api-3f ended]".
-ENDED_SOURCE = re.compile(r"^\[([^\]]+?)(?: [!?]| ended)?\] ")
+ENDED_SOURCE = re.compile(r"^\[([^\]]+?)(?: [!?]| ended)?\](?: |$)")
 SESSION_HOMES = {}  # session id -> the Claude Code folder that holds its record
 SESSION_TITLES = {}  # session id -> the title of the session, for the names on the views page
 KINDS = ("tool results", "your messages", "replies", "thinking", "attachments")  # parts of the context, in this order
@@ -527,15 +527,15 @@ def inside_summary(state):
 
 
 def transcript_marks(sid, home):
-    """["comp 3", "next you push both repos", "prompt fix the login test"] from the transcript of a Claude Code
-    session: how often its context was compacted, the last "Next: ..." line of its last reply, and the start of the
-    last request that the user typed. Only the part of the file that is new since the last pass is read; the
-    position, the count, the line and the request are kept in ~/.cache/cmux-agents/<sid>.seen (mode 600; an older
-    file without the request is read as one with an empty request). A new request from the user, or a reply
-    without such a line, clears the line. A text block that starts with "<" (a system reminder, a command wrapper)
-    is not a request; a tool result has no text block. Also "title Fix the login test": the title that Claude Code
-    gave the session (its "ai-title" record), or the one the user set with /rename ("custom-title"). A state file
-    from before the title was kept is read again from the start of the transcript, once.
+    """["comp 3", "next you push both repos", "said done", "prompt fix the login test"] from the transcript of a
+    Claude Code session: how often its context was compacted, the last "Next: ..." line of its last reply, the state
+    word that this reply starts with (reply_state), and the start of the last request that the user typed. Only the
+    part of the file that is new since the last pass is read; the position and these values are kept in
+    ~/.cache/cmux-agents/<sid>.seen (mode 600). A new request from the user, or a reply without such a line or word,
+    clears them. A text block that starts with "<" (a system reminder, a command wrapper) is not a request; a tool
+    result has no text block. Also "title Fix the login test": the title that Claude Code gave the session (its
+    "ai-title" record), or the one the user set with /rename ("custom-title"). With a state file from before the
+    state word was kept, the transcript is read again from its start, once: its step was cut shorter, too.
     The same read fills the counts in ~/.cache/cmux-agents/<sid>.inside (see inside_line): INSIDE[sid] gets their
     hive keys, EDITS[sid] the edited files, and the result gets "err 3" (failed tool results and API errors) and
     "loop 5" (failed tool results in a row at the end, from LOOP_RUN on). The context parts start again from 0
@@ -546,24 +546,23 @@ def transcript_marks(sid, home):
     seen = os.path.expanduser(f"~/.cache/cmux-agents/{sid}.seen")
     inside = seen[:-len(".seen")] + ".inside"
     state = None
-    offset, count, step, prompt, title, named, cmd, ready = 0, 0, "", "", "", False, "", ""
+    offset, count, step, prompt, title, named, cmd, ready, said = 0, 0, "", "", "", False, "", "", ""
     try:
         with open(seen) as fh:
             parts = fh.read(1000).rstrip("\n").split("\t")
-        if len(parts) > 5:
+        if len(parts) > 8:
             offset, count, step, prompt = int(parts[0]), int(parts[1]), parts[2], parts[3]
             title, named = parts[4], parts[5] == "1"
-            cmd = parts[6] if len(parts) > 6 else ""  # a file from before the command was kept has none
-            ready = parts[7] if len(parts) > 7 else ""  # nor the id of a report reply
+            cmd, ready, said = parts[6], parts[7], parts[8]
     except (OSError, ValueError, IndexError):
         pass  # no state yet, or a damaged one: the file is read from its start
     try:
         size = os.path.getsize(found[0])
         if size < offset:
-            offset, count, step, prompt, title, named, cmd, ready = 0, 0, "", "", "", False, "", ""
+            offset, count, step, prompt, title, named, cmd, ready, said = 0, 0, "", "", "", False, "", "", ""
         state = inside_load(inside, offset)
         if state is None:
-            offset, count, step, prompt, title, named, cmd, ready = 0, 0, "", "", "", False, "", ""
+            offset, count, step, prompt, title, named, cmd, ready, said = 0, 0, "", "", "", False, "", "", ""
             state = inside_new()
         if size > offset:
             with open(found[0], "rb") as fh:
@@ -602,10 +601,10 @@ def transcript_marks(sid, home):
                     continue
                 if turn[0] == "reply":
                     step, cmd = next_step(turn[1])
-                    ready = report_id(record, turn[1])
+                    ready, said = report_id(record, turn[1]), reply_state(turn[1])
                 else:
                     # Runs of spaces, tabs and line breaks become one space, so no tab or line break reaches the file.
-                    step, cmd, ready = "", "", ""  # only a typed request clears the line, not a reminder that the system adds
+                    step, cmd, ready, said = "", "", "", ""  # only a typed request clears the line, not a reminder that the system adds
                     prompt = clean(" ".join(turn[1].split()), 61)
                     if len(prompt) > 60:
                         prompt = prompt[:59].rstrip() + "…"  # a cut request shows that it is cut
@@ -615,7 +614,7 @@ def transcript_marks(sid, home):
             inside_save(inside, state)
             fd = os.open(seen, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
             with os.fdopen(fd, "w") as fh:
-                fh.write(f"{offset}\t{count}\t{step}\t{prompt}\t{title}\t{1 if named else 0}\t{cmd}\t{ready}\n")
+                fh.write(f"{offset}\t{count}\t{step}\t{prompt}\t{title}\t{1 if named else 0}\t{cmd}\t{ready}\t{said}\n")
     except OSError as err:
         print(f"label-tabs: transcript of {sid}: {err}", file=sys.stderr)
     marks = []
@@ -631,7 +630,7 @@ def transcript_marks(sid, home):
         errors, run_now = state["er"] + state["ea"], state["lp"]
         marks = ([f"err {errors}"] if errors else []) + ([f"loop {run_now}"] if run_now >= LOOP_RUN else [])
     return (([f"comp {count}"] if count else []) + ([f"next {step}"] if step else []) + ([f"cmd {cmd}"] if cmd else [])
-            + ([f"prompt {prompt}"] if prompt else []) + ([f"title {title}"] if title else []) + marks)
+            + ([f"said {said}"] if said else []) + ([f"prompt {prompt}"] if prompt else []) + ([f"title {title}"] if title else []) + marks)
 
 
 def screen_state(text, tool=""):
@@ -1235,7 +1234,7 @@ def hive_agent(fields):
             agent["sa"] = int(field[7:])
         elif re.fullmatch(r"tool [a-z][a-z0-9-]{0,11}", field):
             agent["k"] = field[5:]
-        elif not field.startswith(("cold ", "waits ", "asked ", "steps ", "comp ", "next ", "cmd ", "ahead ", "wrong ", "prompt ", "title ", "screen ", "state ", "tool ", "tok ",
+        elif not field.startswith(("cold ", "waits ", "asked ", "steps ", "comp ", "next ", "cmd ", "said ", "ahead ", "wrong ", "prompt ", "title ", "screen ", "state ", "tool ", "tok ",
                                    "err ", "loop ", "overlap ", "with ", "silent ", "profile ", "sess ", "brief ", "last ", "dir ", "home ", "report ")) \
                 and field not in ("dup", "ended", "gone", "safe") and "m" not in agent:
             agent["m"] = field
@@ -1810,18 +1809,26 @@ def hidden_chars(text):
 
 def next_step(text):
     """(step, cmd) from the last "Next: ..." line of a reply; ("", "") when it has none. step: the line without
-    markup, cut to 70 characters. cmd: the first backtick span whole, only when the line names the owner ("you",
+    markup, cut to 110 characters with "…" (two lines of a card in the panel). cmd: the first backtick span whole, only when the line names the owner ("you",
     "owner"), else "". A span over 300 characters, with a separator of the description (| ·), a control character
     or the look of a secret gives "": a cut or changed command must never reach the Copy button."""
     found = NEXT_LINE.findall(text)
     if not found:
         return "", ""
-    step = clean(re.sub(r"[`*_]", "", found[-1]), 70)
+    step = clean(re.sub(r"[`*_]", "", found[-1]), 111)
+    if len(step) > 110:
+        step = step[:109].rstrip() + "…"  # a cut step shows that it is cut
     span = CMD_SPAN.search(found[-1]) if re.match(r"(you|owner)\b", step, re.I) else None
     cmd = span.group(1) if span else ""
     if len(cmd) > 300 or clean(cmd, 300) != cmd or SECRET_LIKE.search(cmd) or SECRET_RUN.search(cmd):
         cmd = ""
     return step, cmd
+
+
+def reply_state(text):
+    """"done", "not done" or "blocked" when a reply starts with that word, else ""."""
+    found = REPORT_START.match(text)
+    return found.group(1).lower() if found else ""
 
 
 def clean(text, limit):
@@ -2216,8 +2223,8 @@ def codex_context(home):
 
 
 def codex_next(home):
-    """(step, cmd) of next_step for the last finished turn in the newest Codex session file of one Codex folder;
-    ("", "") when none. Codex closes a turn with a "task_complete" event that carries "last_agent_message" and opens
+    """(step, cmd) of next_step, then reply_state, for the last finished turn in the newest Codex session file of one
+    Codex folder; ("", "", "") when none. Codex closes a turn with a "task_complete" event that carries "last_agent_message" and opens
     one with "task_started". The last of the two decides: a turn still in progress, a last reply with no Next line,
     or an event that does not parse gives nothing, never the line of an older turn. A turn whose "root_turn_id"
     names another turn counts only when that root turn started in the same read part: a subagent thread has its
@@ -2229,7 +2236,7 @@ def codex_next(home):
         _seen, lines = codex_tail(files[0]) if files else (0, [])
     except OSError as error:
         print(f"label-tabs: codex next: cannot read a session file: {type(error).__name__}", file=sys.stderr)
-        return "", ""
+        return "", "", ""
     events = []  # the payloads of the turn events in file order; None for one that does not parse
     for line in lines:
         if '"task_complete"' not in line and '"task_started"' not in line:
@@ -2242,18 +2249,18 @@ def codex_next(home):
         if isinstance(payload, dict) and payload.get("type") in ("task_started", "task_complete"):
             events.append(payload)  # else the words stand inside another record, such as a reply that quotes them
     if not events or events[-1] is None or events[-1]["type"] == "task_started":
-        return "", ""
+        return "", "", ""
     last = events[-1]
     root = last.get("root_turn_id")
     if root and root != last.get("turn_id") and not any(
             e and e["type"] == "task_started" and e.get("turn_id") == root for e in events):
-        return "", ""
+        return "", "", ""
     text = last.get("last_agent_message")
-    return next_step(text) if isinstance(text, str) else ("", "")
+    return (*next_step(text), reply_state(text)) if isinstance(text, str) else ("", "", "")
 
 
 def codex_marks(tabs, claude_keys):
-    """tab id -> ["ctx 40%", "tok 108000", "next you run the tests", "cmd make test"] for a live Codex tab, from
+    """tab id -> ["ctx 40%", "tok 108000", "next you run the tests", "cmd make test", "said done"] for a live Codex tab, from
     codex_context and codex_next of its Codex folder.
     tabs: Codex folder -> the ids of the tabs that run Codex with it. Limit: the newest session file of a folder
     can belong to another Codex run of that folder (a second tab, a run outside cmux that the process list does
@@ -2264,9 +2271,9 @@ def codex_marks(tabs, claude_keys):
         if len(keys) != 1 or keys & claude_keys:
             continue
         CODEX_INSIDE[next(iter(keys))] = codex_tools(home)
-        figure, (step, cmd) = codex_context(home), codex_next(home)
+        figure, (step, cmd, said) = codex_context(home), codex_next(home)
         fields = (([f"ctx {figure[0]}%", f"tok {figure[1]}"] if figure else []) + ([f"next {step}"] if step else [])
-                  + ([f"cmd {cmd}"] if cmd else []))
+                  + ([f"cmd {cmd}"] if cmd else []) + ([f"said {said}"] if said else []))
         if fields:
             found[next(iter(keys))] = fields
     return found
@@ -2690,7 +2697,7 @@ def _agy_format_steps(raw_steps):
 def _agy_state_new(real_path):
     st = inside_new()
     st.update({"v": 1, "p": real_path, "raw_model": "", "model": "", "tok": 0, "ctx": None,
-               "prompt": "", "next": "", "cmd": "", "comp": 0, "steps": "", "wrote": []})
+               "prompt": "", "next": "", "cmd": "", "said": "", "comp": 0, "steps": "", "wrote": []})
     return st
 
 
@@ -2708,7 +2715,7 @@ def _agy_state_load(cache_path, real_path, size):
         for key in ("tn", "er", "ea", "lp", "hk", "hb", "hm", "comp", "tok"):
             st[key] = int(old.get(key) or 0)
         st["ctx"] = int(old["ctx"]) if isinstance(old.get("ctx"), int) and not isinstance(old.get("ctx"), bool) else None
-        for key in ("raw_model", "model", "prompt", "next", "cmd", "steps"):
+        for key in ("raw_model", "model", "prompt", "next", "cmd", "said", "steps"):
             st[key] = str(old.get(key) or "")
         st["wrote"] = [str(x) for x in (old.get("wrote") or []) if isinstance(x, str)][:50]
         st["tools"] = {str(k): int(v) for k, v in (old.get("tools") or {}).items()}
@@ -2738,7 +2745,7 @@ def agy_transcript(cid, root=None):
     read incrementally from an Antigravity conversation transcript.jsonl (cached in ~/.cache/cmux-agents/<cid>.agy)."""
     base = root or AGY_ROOT
     path = os.path.join(base, "brain", cid, ".system_generated", "logs", "transcript.jsonl")
-    info = {"model": "", "tok": 0, "ctx": None, "prompt": "", "next": "", "cmd": "", "last_at": 0.0,
+    info = {"model": "", "tok": 0, "ctx": None, "prompt": "", "next": "", "cmd": "", "said": "", "last_at": 0.0,
             "wrote": set(), "comp": 0, "err": 0, "loop": 0, "inside": {}, "edits": {}, "steps": ""}
     try:
         size = os.path.getsize(path)
@@ -2790,7 +2797,7 @@ def agy_transcript(cid, root=None):
                     text = re.sub(r"</?USER_REQUEST>", "", text)
                     asked = " ".join(text.split())
                     if asked and not asked.startswith("<"):
-                        st["next"], st["cmd"] = "", ""
+                        st["next"], st["cmd"], st["said"] = "", "", ""
                         prompt = clean(asked, 61)
                         if len(prompt) > 60:
                             prompt = prompt[:59].rstrip() + "…"
@@ -2840,6 +2847,7 @@ def agy_transcript(cid, root=None):
                     if isinstance(text, str) and text.strip():
                         parts["replies"] = parts.get("replies", 0) + len(text)
                         st["next"], st["cmd"] = next_step(text)
+                        st["said"] = reply_state(text)
             st["wrote"] = list(wrote_set)
             st["o"] += len(raw)
             if use_cache:
@@ -2854,6 +2862,7 @@ def agy_transcript(cid, root=None):
         "prompt": st["prompt"],
         "next": st["next"],
         "cmd": st["cmd"],
+        "said": st["said"],
         "wrote": set(st["wrote"]),
         "comp": st["comp"],
         "err": st["er"] + st["ea"],
@@ -2946,6 +2955,8 @@ def agy_marks(agy_pids, by_id, states, claude_keys, root=None, prs=None):
             fields.append(f"next {tr['next']}")
         if tr["cmd"]:
             fields.append(f"cmd {tr['cmd']}")
+        if tr["said"]:
+            fields.append(f"said {tr['said']}")
         if tr["prompt"]:
             fields.append(f"prompt {tr['prompt']}")
         if title:
@@ -3307,19 +3318,20 @@ def main():
     set_models(tree, models, strip_segments(board_runs))
     set_needs_you({workspace: ", ".join(sorted(items))[:120] for workspace, items in waiting.items()})
 
-    # A label to strip: a derived name ("api-3f") or the name of a live session (the owner can rename a session
-    # to any text). One or more in a row, so a title that got the same label twice is repaired.
-    known = "|".join([DERIVED_NAME] + [re.escape(name) for name, *_rest in names.values()])
-    old_label = re.compile(rf"^(\[(?:{known})(?: [!?]| ended)?\] )+")
+    # A label to strip: a derived name ("api-3f") or the name of a live or ended session (the owner can rename a
+    # session to any text). One or more in a row, also with no title after it, so a title that got the same label twice
+    # is repaired. An ended name that was missing here put one more label on its title at each pass.
+    known = "|".join([DERIVED_NAME] + [re.escape(name) for name, *_rest in [*names.values(), *ended.values()]])
+    old_label = re.compile(rf"^(\[(?:{known})(?: [!?]| ended)?\](?: |$))+")
     titles = {}  # surface id -> the title that the tab has after this pass
     for key, (ref, title, _workspace) in by_id.items():
         bare = old_label.sub("", title)
         if key in labels:
-            wanted = f"{labels[key]} {bare}"
+            wanted = f"{labels[key]} {bare}".rstrip()
         elif key in ended:
-            wanted = f"[{ended[key][0]} ended] {ended[key][2] or bare}"
+            wanted = f"[{ended[key][0]} ended] {ended[key][2] or bare}".rstrip()
         else:
-            wanted = bare
+            wanted = bare or title  # a label alone stays: no tab gets an empty title
         titles[key] = wanted
         if wanted == title:
             continue
