@@ -557,7 +557,8 @@ const aaccStarts = computed(() => {
       const [id, tool, at, project, title, ...more] = item.split("=");
       if (more.length || !/^[0-9a-f]{12}$/.test(id ?? "") || !/^[a-z]{1,12}$/.test(tool ?? "") || !/^\d{1,12}$/.test(at ?? "")
         || !/^[A-Za-z0-9 .,:()\/'-]{0,24}$/.test(project ?? "") || !/^[A-Za-z0-9 .,:()\/'-]{0,48}$/.test(title ?? "")) continue;
-      found[id] = { key: "s:" + id, kind: "start", tool, askedAt: Number(at), project, title };
+      // pills and wsColor: the orange "your turn" dot and a grey rail in the gutter, as the other rows have.
+      found[id] = { key: "s:" + id, kind: "start", tool, askedAt: Number(at), project, title, pills: [{ id: "you" }], wsColor: "#A0A0A5" };
     }
   }
   return Object.values(found);
@@ -2153,23 +2154,27 @@ function packetRow(entry) {
     .contextMenu([Menu(first.launched ? "Launch Again" : "Launch", menu)]);
 }
 
-// A worker that AACC queued: its title, then "start", its tool and project, how long it waits and the owner's step. The
+// A worker that AACC queued: its title and tool, then "start", how long it waits, what a click does and its project. The
 // panel starts no worker: a click opens a tab that runs the fixed command "aacc open", which opens the board.
 function startRow(entry) {
-  const text = () => [entry().tool, entry().project, entry().askedAt ? "waiting " + fmtElapsed((data.clock()?.epoch ?? 0) - entry().askedAt) : "",
-    "click Start on the AACC board"].filter(Boolean).join(" · ");
-  return HStack({ spacing: 6 }, [
-    VStack({ spacing: 4 }, [
-      Text(() => entry().title || "AACC worker").font(12).monospaced().weight("semibold").lineLimit(1).truncation("tail"),
-      HStack({ spacing: 0 }, [
-        Text("start").font(11).monospaced().weight("semibold").lineLimit(1).fixedSize().color(ORANGE).paddingTrailing(6),
-        Text(text).font(11).monospaced().color(META).lineLimit(1).truncation("tail").help(text),
-      ]),
+  const text = () => [entry().askedAt ? "waiting " + fmtElapsed((data.clock()?.epoch ?? 0) - entry().askedAt) : "",
+    "click opens the AACC board", entry().project].filter(Boolean).join(" · ");
+  // Each text ranks above the gap of its line, as in titleLine: a gap of the same rank would take half of the line.
+  return HStack({ spacing: 6 }, [gutter(entry), VStack({ spacing: 4 }, [
+    HStack({ spacing: 6 }, [
+      Text(() => entry().title || "AACC worker").font(TITLE_PT).monospaced().weight("semibold").lineLimit(1).truncation("tail").layoutPriority(1)
+        .help(() => entry().title),
+      Spacer(),
+      Text(() => entry().tool).font(10).monospaced().weight("medium").lineLimit(1).fixedSize().color(MODEL_INK),
     ]),
-    Spacer(),
-  ])
-    .paddingLeading(9).paddingTrailing(8).paddingVertical(5)
-    .background("#FFFFFF0A").cornerRadius(10).hoverBackground("#FFFFFF0D")
+    HStack({ spacing: 0 }, [
+      Text("start").font(11).monospaced().weight("semibold").lineLimit(1).fixedSize().color(ORANGE).paddingTrailing(6),
+      Text(text).font(11).monospaced().color(META).lineLimit(1).truncation("tail").layoutPriority(1).help(text),
+      Spacer(),
+    ]),
+  ]).paddingVertical(4)])
+    .paddingLeading(9).paddingTrailing(8)
+    .cornerRadius(10).hoverBackground("#FFFFFF0D")
     .frame({ maxWidth: "infinity" })
     .onTap(openAacc);
 }

@@ -1608,7 +1608,15 @@ check("an AACC worker that waits for Start is a NEEDS YOU card, and a tap opens 
   board(good);
   must(shown("2 need you").length === 1, "the head does not count the card: " + withText((t) => t.includes("need you")).map((n) => n.props.text).join(" | "));
   must(shown(TITLE).length === 1 && shown("start").length === 1, "no card: " + textOf());
-  must(withText((t) => t.includes("codex") && t.includes("shop api") && t.includes("waiting 5m") && t.includes("Start")).length === 1, "the card does not say who, where, how long and what to do");
+  const row = tapTarget(shown(TITLE)[0]), under = (n) => [n, ...n.children.map(node).filter(Boolean).flatMap(under)];
+  const line = under(row).find((n) => String(n.props.text ?? "").includes("waiting 5m"));
+  must(line && /^waiting 5m · .*AACC board.* · shop api$/.test(line.props.text) && under(row).some((n) => n.props.text === "codex"), "the card does not say how long, what to do, where and who");
+  // A gap with the same rank as a text takes half of the line, so the text is cut while the line still has space.
+  for (const text of [shown(TITLE)[0], line]) {
+    const gaps = [...row.children, ...parentOf(text.id).children].map(node).filter((n) => n?.type === "spacer");
+    must(gaps.length === 1 && (text.props.layoutPriority ?? 0) > (gaps[0].props.layoutPriority ?? 0), "a gap cuts the text: " + text.props.text);
+  }
+  must(under(row).some((n) => n.type === "circle" && n.props.fill === "#FF9F0A"), "the card has no orange dot, as the rows above it have");
   const before = cmuxCalls().length;
   ctx.__dispatch(tapTarget(shown(TITLE)[0]).id, "tap", null);
   const calls = cmuxCalls().slice(before);

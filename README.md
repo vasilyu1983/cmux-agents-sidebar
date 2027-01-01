@@ -180,7 +180,7 @@ A lead session writes its worker prompts once, in a packet: `/private/tmp/claude
 
 AACC is a separate board that starts workers in cmux tabs. Without it, nothing here changes.
 
-- A worker that waits for your `Start` on the board is a card in `NEEDS YOU`: its title, then `start`, its tool, its project and how long it waits. The panel starts no worker. A click on the card opens a tab that runs `aacc open`, which opens the board. When AACC does not run, that command starts it, and AACC then starts the workers that you let their lead start by itself. Such a worker gets no card.
+- A worker that waits for your `Start` on the board is a card in `NEEDS YOU`: its title and tool, then `start`, how long it waits and its project. The panel starts no worker. A click on the card opens a tab that runs `aacc open`, which opens the board. When AACC does not run, that command starts it, and AACC then starts the workers that you let their lead start by itself. Such a worker gets no card.
 - A started worker shows `← <lead>`, as a worker of a packet does. AACC writes the packet, so the lead comes from its board: the session in the tab where the lead's `aacc wait` command ran, or the first one in the tab where the board launched the lead. A lead that never ran that command and was not launched by the board is not known, and the row shows no lead.
 - A lead needs a session name on its tab, so only a Claude Code or an Antigravity session shows as a lead.
 - The watcher runs after an agent event, and at the latest every 5 minutes, so a card can come or go that late.
