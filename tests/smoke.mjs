@@ -1805,9 +1805,17 @@ check("Show Changes runs one fixed command in the session's repo, and a session 
     const open = [plain, repo("own-hooks-folder", set("core.hooksPath", ".husky"))];
     const refused = [repo("fsmonitor", set("core.fsmonitor", prog)), repo("textconv", set("diff.x.textconv", prog)), repo("filter", set("filter.x.clean", prog)),
       repo("bytes", (dir) => fs.appendFileSync(path.join(dir, ".git", "config"), Buffer.from("[diff \"\xff\"]\n\ttextconv = x\n", "latin1"))),
-      repo("uploadpack", set("remote.origin.uploadpack", prog)), repo("hook", (dir) => hook(dir, ".git/hooks")),
-      repo("hooks-path", (dir) => { set("core.hooksPath", ".husky")(dir); hook(dir, ".husky"); }), repo("submodule", (dir) => git(dir, "submodule", "--quiet", "add", plain, "sub"))];
-    const stops = (dir) => spawnSync("sh", ["-c", guard], { cwd: dir, env }).status === 0;
+      // A diff in a partial clone downloads files, and the download runs more programs of the repo (uploadpack, sshCommand).
+      repo("partial", set("remote.origin.promisor", "true")), repo("partial-extension", set("extensions.partialClone", "origin")), repo("hook", (dir) => hook(dir, ".git/hooks")),
+      repo("hooks-path", (dir) => { set("core.hooksPath", ".husky")(dir); hook(dir, ".husky"); }), repo("submodule", (dir) => git(dir, "submodule", "--quiet", "add", plain, "sub")),
+      repo("submodule-not-listed", (dir) => git(dir, "update-index", "--add", "--cacheinfo", "160000," + "1".repeat(40) + ",sub")),
+      repo("unreadable", (dir) => { fs.rmSync(path.join(dir, ".git"), { recursive: true }); fs.writeFileSync(path.join(dir, ".git"), "gitdir: /nowhere\n"); })];
+    // The check prints nothing: a name from the repo's config can hold codes that the terminal obeys.
+    const stops = (dir) => {
+      const r = spawnSync("sh", ["-c", guard], { cwd: dir, env });
+      must(r.stdout.length + r.stderr.length === 0, path.basename(dir) + ": the check prints " + r.stdout + r.stderr);
+      return r.status === 0;
+    };
     must(open.every((dir) => !stops(dir)), "an ordinary repo is refused: " + open.filter(stops).map((d) => path.basename(d)));
     must(refused.every(stops), "opened, though a program of the repo would run: " + refused.filter((d) => !stops(d)).map((d) => path.basename(d)));
   } finally {

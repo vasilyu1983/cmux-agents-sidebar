@@ -1624,14 +1624,16 @@ function sendReport(row) {
 // a parameter, never into the command, and the two ids are checked. The tab closes when the viewer is open, and stays
 // with the error when it is not. SWIFT_DETERMINISTIC_HASHING: without it "cmux diff" of cmux 0.65.2 fails at random
 // with "Broken pipe" (manaflow-ai/cmux issue 40251; report-send.sh says why).
-// The cmux app makes the diff, and git then runs programs that the repo itself sets: a fsmonitor, textconv, filter or
-// uploadpack in its config, a post-index-change hook, and the same in a submodule (all but the filter seen in tests). No
-// setting given to "cmux diff" reaches the app, so a repo with one of these is not opened, and the tab names it. A fresh
-// clone has none; an unpacked folder can. LC_ALL=C: a name with bytes that are no UTF-8 must match too.
-const OWN_PROGRAMS = 'LC_ALL=C git config --show-scope --name-only --get-regexp "^(core[.]fsmonitor|diff[.].*[.]textconv|filter[.].*[.](clean|process)|remote[.].*[.]uploadpack)" | LC_ALL=C grep -E "^(local|worktree)"'
-  + ' || { [ -e "$(git rev-parse --git-path hooks/post-index-change)" ] && echo "hook post-index-change"; }'
-  + ' || git submodule --quiet foreach pwd | grep .';
-const NOT_OPENED = 'cd; echo "Show Changes did not open this repo: the diff could run a program that the repo sets (above: a setting, a hook or a submodule)."';
+// The cmux app makes the diff, and git then runs programs that the repo itself sets. No setting given to "cmux diff"
+// reaches the app, so the tab first looks for what ran a program in tests, and does not open a repo that has: a fsmonitor,
+// textconv or filter in its own config, a post-index-change hook, a submodule (it has its own config), or a partial clone
+// (the diff downloads files, and that runs more programs). A repo that git cannot read is not opened either. The tab gives
+// no name from the config, as a name can hold codes that the terminal obeys. LC_ALL=C: a name that is no UTF-8 must match too.
+const OWN_PROGRAMS = '! git config --list >/dev/null 2>&1'
+  + ' || LC_ALL=C git config --show-scope --name-only --get-regexp "^(core[.]fsmonitor|diff[.].*[.]textconv|filter[.]|extensions[.]partialclone|remote[.].*[.](promisor|partialclonefilter))" | LC_ALL=C grep -E "^(local|worktree)" >/dev/null'
+  + ' || [ -e "$(git rev-parse --git-path hooks/post-index-change)" ]'
+  + ' || git ls-files --stage | grep "^160000 " >/dev/null';
+const NOT_OPENED = 'cd; echo "Show Changes did not open this repo. It is a partial clone, git cannot read it, or it has a setting, a hook or a submodule that can run a program in a diff."';
 function showChanges(row) {
   if (!row.repo || !ID.test(row.wsId) || !ID.test(row.tabId)) return;
   const run = "if " + OWN_PROGRAMS + "; then " + NOT_OPENED + "; else SWIFT_DETERMINISTIC_HASHING=1 cmux diff --branch --workspace " + row.wsId + " --surface " + row.tabId + ' --cwd "$PWD" --focus true && exec cmux close-surface --surface "$CMUX_SURFACE_ID" --force; fi; ';
