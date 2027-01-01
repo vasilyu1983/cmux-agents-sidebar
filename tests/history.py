@@ -1041,7 +1041,8 @@ check("a whole pass names the tool that runs in a tab, so the panel has a row fo
 moved = parts.get("moved plan", "").replace(": ", " · ", 1).split(" · ")
 check("a whole pass gives a tab the session that moved to the background: its name, its id and its state now",
       dict(renamed).get("surface:9") == "[moved plan !] t9" and "old-c3" not in parts
-      and {"sess dddddddd" + SID[8:], "waits permission prompt", "tool claude", "state needs_input", "asked 1798800000"} <= set(moved))
+      and {"sess dddddddd" + SID[8:], "waits permission prompt", "tool claude", "state needs_input", "asked 1798800000"} <= set(moved)
+      and not any(f.startswith("since ") for f in moved))
 check("the two records of a session that moved to the background are one session, not a duplicate", "dup" not in moved)
 check("a session that did not move has no state of its own: cmux reports it", not any(f.startswith(("state ", "tool ")) for f in parts.get("main-a1", "").split(" · ")))
 with open(os.path.join(e2e_home, "tabs.json")) as fh:
@@ -1219,9 +1220,23 @@ write(agy_cache_file, json.dumps(dict(agy_old, v=1)))
 check("an Antigravity cache file of an older version is read again from the start of the transcript",
       watcher.agy_transcript(agy_tr_cid, root=agy_full_box)["said"] == "blocked")
 with open(agy_tr_path, "a") as fh:
-    fh.write(json.dumps({"type": "USER_INPUT", "content": "<USER_REQUEST>\nretry it\n</USER_REQUEST>"}) + "\n")
+    fh.write(json.dumps({"type": "USER_INPUT", "content": "<USER_REQUEST>\nretry it\n</USER_REQUEST>", "created_at": "2026-12-22T11:00:00Z"}) + "\n")
+tr3 = watcher.agy_transcript(agy_tr_cid, root=agy_full_box)
 check("an Antigravity reply gives its state word, and a new request clears it",
-      tr2["said"] == "blocked" and watcher.agy_transcript(agy_tr_cid, root=agy_full_box)["said"] == "")
+      tr2["said"] == "blocked" and tr3["said"] == "")
+agy_row = lambda screen: watcher.agy_marks({"TAB-9": 7}, {"TAB-9": ("surface:9", "t", "workspace:1")}, {"TAB-9": screen}, set(), root=agy_full_box, prs={})[0][5]
+saved_presence, watcher.agy_presence = watcher.agy_presence, lambda root=None: {7: agy_tr_cid}
+try:
+    agy_working, agy_idle = agy_row("working"), agy_row("idle")
+finally:
+    watcher.agy_presence = saved_presence
+# cmux can miss a pause between two requests and count on: a row read "2h 29m" for a turn of 23 seconds.
+check("an Antigravity part gives the time of its state: the last request while it works, the last record when it is idle",
+      {"state working", "since 1797937200"} <= set(agy_working)
+      and {"state idle", f"since {int(os.path.getmtime(agy_tr_path))}"} <= set(agy_idle))
+check("the time of a state is never taken as the model", "m" not in watcher.hive_agent(["since 1797937200"]))
+check("the time of the last Antigravity request is kept, also in the next pass that reads only the cache; none when the record has none",
+      tr1["turn_at"] == 0 and tr3["turn_at"] == watcher.agy_transcript(agy_tr_cid, root=agy_full_box)["turn_at"] == 1797937200)
 check("Antigravity incremental transcript appends errors and detects loop >= 5 without double-counting",
       tr2["comp"] == 1 and tr2["inside"]["tn"] == 3 and tr2["err"] == 6 and tr2["loop"] == 5)
 check("hive_agent excludes asked and steps from model",

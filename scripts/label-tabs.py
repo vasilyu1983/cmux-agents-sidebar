@@ -758,7 +758,7 @@ def claude_names():
         if job in jobs:
             names[pid] = names.pop(jobs.pop(job))
             _name, waits, _stalled, fields, status, since, _sid = names[pid]
-            fields += ["tool claude"] + ([f"state {status}"] if status else []) + ([f"asked {int(since / 1000)}"] if waits and since else [])
+            fields += ["tool claude"] + ([f"state {status}"] if status else []) + ([f"{'asked' if waits else 'since'} {int(since / 1000)}"] if since else [])
             for group in places.values():
                 group.pop(pid, None)
     # Two live sessions in one folder on one work branch: both get "dup".
@@ -1266,7 +1266,7 @@ def hive_agent(fields):
             agent["sa"] = int(field[7:])
         elif re.fullmatch(r"tool [a-z][a-z0-9-]{0,11}", field):
             agent["k"] = field[5:]
-        elif not field.startswith(("cold ", "waits ", "asked ", "steps ", "comp ", "next ", "cmd ", "said ", "ahead ", "wrong ", "prompt ", "title ", "screen ", "state ", "tool ", "tok ",
+        elif not field.startswith(("cold ", "waits ", "asked ", "since ", "steps ", "comp ", "next ", "cmd ", "said ", "ahead ", "wrong ", "prompt ", "title ", "screen ", "state ", "tool ", "tok ",
                                    "err ", "loop ", "overlap ", "with ", "silent ", "profile ", "sess ", "brief ", "last ", "dir ", "home ", "repo ", "report ")) \
                 and field not in ("dup", "ended", "gone", "safe") and "m" not in agent:
             agent["m"] = field
@@ -2773,7 +2773,7 @@ def _agy_format_steps(raw_steps):
 
 def _agy_state_new(real_path):
     st = inside_new()
-    st.update({"v": 2, "p": real_path, "raw_model": "", "model": "", "tok": 0, "ctx": None,
+    st.update({"v": 3, "p": real_path, "raw_model": "", "model": "", "tok": 0, "ctx": None, "turn": 0,
                "prompt": "", "next": "", "cmd": "", "said": "", "comp": 0, "steps": "", "wrote": []})
     return st
 
@@ -2782,14 +2782,14 @@ def _agy_state_load(cache_path, real_path, size):
     try:
         with open(cache_path) as fh:
             old = json.loads(fh.read(600000))
-        if not isinstance(old, dict) or old.get("v") != 2 or old.get("p") != real_path:
+        if not isinstance(old, dict) or old.get("v") != 3 or old.get("p") != real_path:
             return None
         offset = int(old["o"])
         if offset < 0 or offset > size:
             return None
         st = _agy_state_new(real_path)
         st["o"] = offset
-        for key in ("tn", "er", "ea", "lp", "hk", "hb", "hm", "comp", "tok"):
+        for key in ("tn", "er", "ea", "lp", "hk", "hb", "hm", "comp", "tok", "turn"):
             st[key] = int(old.get(key) or 0)
         st["ctx"] = int(old["ctx"]) if isinstance(old.get("ctx"), int) and not isinstance(old.get("ctx"), bool) else None
         for key in ("raw_model", "model", "prompt", "next", "cmd", "said", "steps"):
@@ -2818,11 +2818,11 @@ def _agy_state_save(cache_path, st):
 
 
 def agy_transcript(cid, root=None):
-    """{model, tok, ctx, prompt, next, cmd, last_at, wrote, comp, err, loop, inside, edits, steps}
+    """{model, tok, ctx, prompt, next, cmd, last_at, turn_at, wrote, comp, err, loop, inside, edits, steps}
     read incrementally from an Antigravity conversation transcript.jsonl (cached in ~/.cache/cmux-agents/<cid>.agy)."""
     base = root or AGY_ROOT
     path = os.path.join(base, "brain", cid, ".system_generated", "logs", "transcript.jsonl")
-    info = {"model": "", "tok": 0, "ctx": None, "prompt": "", "next": "", "cmd": "", "said": "", "last_at": 0.0,
+    info = {"model": "", "tok": 0, "ctx": None, "prompt": "", "next": "", "cmd": "", "said": "", "last_at": 0.0, "turn_at": 0,
             "wrote": set(), "comp": 0, "err": 0, "loop": 0, "inside": {}, "edits": {}, "steps": ""}
     try:
         size = os.path.getsize(path)
@@ -2875,6 +2875,7 @@ def agy_transcript(cid, root=None):
                     asked = " ".join(text.split())
                     if asked and not asked.startswith("<"):
                         st["next"], st["cmd"], st["said"] = "", "", ""
+                        st["turn"] = int(_parse_iso_epoch(rec.get("created_at")))
                         prompt = clean(asked, 61)
                         if len(prompt) > 60:
                             prompt = prompt[:59].rstrip() + "…"
@@ -2940,6 +2941,7 @@ def agy_transcript(cid, root=None):
         "next": st["next"],
         "cmd": st["cmd"],
         "said": st["said"],
+        "turn_at": st["turn"],
         "wrote": set(st["wrote"]),
         "comp": st["comp"],
         "err": st["er"] + st["ea"],
@@ -2999,6 +3001,10 @@ def agy_marks(agy_pids, by_id, states, claude_keys, root=None, prs=None):
             fields.append(tr["model"])
         fields.append(f"state {status}")
         fields.append("tool agy")
+        # The time of the state: cmux can miss a pause between two requests, and its time then counts on.
+        since = {"working": tr["turn_at"], "idle": int(last_at)}.get(status, 0)
+        if since:
+            fields.append(f"since {since}")
         if tr["ctx"] is not None:
             fields.append(f"ctx {tr['ctx']}%")
         if tr["tok"]:

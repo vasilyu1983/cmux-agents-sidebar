@@ -439,7 +439,7 @@ check("the panel head, control row, chips and search field have their new form",
   must(withText((t) => t === "!" || t === "▶").length === 0, "the needs or working chip is still in the chip row");
   const done = withText((t) => t === "✓")[0];
   const c = parentOf(done.id);
-  must(c.props.paddingHorizontal === 10 && c.props.cornerRadius === 12 && c.props.background === "#FFFFFF0F" && c.props.hoverBackground === "#FFFFFF1A", "the ✓ chip is not a capsule chip");
+  must(c.props.paddingHorizontal === 9 && c.props.cornerRadius === 12 && c.props.background === "#FFFFFF0F" && c.props.hoverBackground === "#FFFFFF1A", "the ✓ chip is not a capsule chip");
   must(c.props.help === "finished, not seen", "the ✓ chip does not name its filter on hover");
   must(c.children.map(node).some((n) => n.props.text === "1" && n.props.monospaced === true && n.props.color === META), "the ✓ chip has no META count");
   // The saved view has ended rows on, so the Reset chip shows.
@@ -561,13 +561,14 @@ check("the sub badge opens the subagent rows, from cmux data and from the descri
 });
 check("no chip row is wider than a 300 pt sidebar, by the estimate of the panel; the Limits grouping has the fainter fill", () => {
   // cmux does not wrap a row: the panel packs the chips into rows of 280 pt at most, by 6.7 pt a character.
+  // A chip has 9 pt at each side, and 4 pt to the next one.
   const chips = reachable().filter((n) => n.props.cornerRadius === 12);
   must(chips.length >= 3, "fewer than 3 chips in the fixture");
   const rows = new Map();
   for (const c of chips) {
     const texts = (c.children ?? []).map(node).filter((n) => typeof n.props.text === "string").map((n) => n.props.text);
     const label = typeof c.props.text === "string" ? [c.props.text] : texts;
-    const w = 24 + 6.7 * label[0].length + (label[1] ? 4 + 6.1 * label[1].length : 0);
+    const w = 2 * c.props.paddingHorizontal + 4 + 6.7 * label[0].length + (label[1] ? 4 + 6.1 * label[1].length : 0);
     const row = parentOf(c.id).id;
     rows.set(row, (rows.get(row) ?? 0) + w);
   }
@@ -1589,6 +1590,27 @@ check("a Claude Code session that moved to the background keeps its row", () => 
   must(withText((t) => t === "Copy /compact").length === 1 && withText((t) => t === "Send /compact").length === 0, "the menu types into its tab");
   show("tool claude · state idle", [agent("run-2", E(1), "idle", "claude")]);
   must(rows().length === 1 && withText((t) => t === "Send /compact").length === 1, "the session that cmux lists lost its row or its Send");
+  // cmux has no time for such a row: the watcher gives the time of the last change of the state.
+  const times = () => subtree(rows()[0]).map((n) => n.props.text);
+  show("tool claude · state working · since " + (EPOCH - 120));
+  must(times().includes("2m"), "the row has no time: " + times().join(" | "));
+  show("tool claude · state idle · since " + (EPOCH - 7300));
+  must(times().includes("2h") && withText((t) => t === "1h+").length === 1, "an idle row has no time, or is not in the 1h+ chip: " + times().join(" | "));
+  ctx.__setData("workspaces", JSON.stringify(workspaces));
+});
+check("the time of a state that the watcher reads wins over the time of cmux", () => {
+  // Seen on a real Mac: cmux missed a pause of an Antigravity session and showed 2h 29m for a turn of 23 seconds.
+  const show = (part) => ctx.__setData("workspaces", JSON.stringify([{
+    id: "ws-since", title: "ignored", directory: "/work/app", color: "#336699", selected: true, unread: 0,
+    description: ["/work/app", "@home: " + HOME, E(1) + ": Neon 4 high · tool agy · " + part].join(" | "),
+    tabs: [tab(1, "[app-b8] Improve the work", { id: E(1) })],
+    agents: [agent("run-1", E(1), "working", "antigravity", { sinceEpoch: EPOCH - 8940, lastActivityAt: EPOCH - 9000 })], prs: [],
+  }]));
+  const texts = () => subtree(withText((t) => t === "Improve the work").map(tapTarget).find((n) => n && n.props.cornerRadius === 10)).map((n) => n.props.text);
+  show("state working · since " + (EPOCH - 23));
+  must(texts().includes("23s") && !texts().includes("2h 29m"), "the row shows the time of cmux: " + texts().join(" | "));
+  show("state working · since soon");
+  must(texts().includes("2h 29m"), "a malformed time hides the time of cmux: " + texts().join(" | "));
   ctx.__setData("workspaces", JSON.stringify(workspaces));
 });
 check("a title that only repeats the session name stands once, also with the mark of a stalled session", () => {
@@ -2048,6 +2070,25 @@ check("a chain of leads, a circle or a malformed link never hides a session", ()
     team({ links: [bad] });
     must(has("[wk-4]") === 1 && !teamLine() && !all().some((t) => t.startsWith("← ")), "a malformed link counts: " + bad);
   }
+  ctx.__setData("workspaces", JSON.stringify(workspaces));
+});
+check("five chips with a two-digit count stand on one line", () => {
+  // Seen on a real Mac: "you 3" stood alone on a second line, for 0.4 pt.
+  const id = (n) => "ABABABAB-0000-0000-0000-0000000000" + String(n).padStart(2, "0");
+  const ns = (from, to) => Array.from({ length: to - from + 1 }, (_, i) => from + i);
+  ctx.__setData("workspaces", JSON.stringify([{
+    id: "ws-chips", title: "ignored", directory: "/work/chips", color: "#336699", selected: true, unread: 0,
+    description: ["/work/chips", "@home: " + HOME, ...ns(1, 7).map((n) => "s-" + n + ": sonnet" + (n <= 3 ? " · next you read it" : "") + (n === 4 ? " · pr #7 open" : ""))].join(" | "),
+    tabs: ns(1, 17).map((n) => tab(1, n <= 7 ? "[s-" + n + "] Work " + n : "zsh " + n, { id: id(n), surfaceId: "SF-c" + n })),
+    agents: [...ns(1, 7).map((n) => agent("c" + n, id(n), "idle", "claude", { lastActivityAt: EPOCH - 7200 })),
+      ...ns(8, 17).map((n) => agent("c" + n, id(n), "ended", "claude", { lastActivityAt: EPOCH - 86400 }))], prs: [],
+  }]));
+  for (const n of withText((x) => x === "✕ Reset")) tap(n);  // a filter of an earlier check
+  const chips = reachable().filter((n) => n.props.cornerRadius === 12);
+  const shown = chips.map((c) => (c.children ?? []).map(node).map((n) => n.props.text).filter(Boolean).join(" "));
+  must(["PR 1", "1h+ 7", "you 3", "ended 10"].every((t) => shown.includes(t)), "the fixture has other chips: " + shown.join(", "));
+  const lineOf = (n) => { let p = parentOf(n.id); while (p && !/HStack/i.test(p.type)) p = parentOf(p.id); return p?.id; };
+  must(new Set(chips.map(lineOf)).size === 1 && lineOf(chips[0]), "the chips take more than one line: " + shown.join(", "));
   ctx.__setData("workspaces", JSON.stringify(workspaces));
 });
 

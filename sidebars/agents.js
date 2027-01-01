@@ -174,14 +174,16 @@ function foldAll(fold) {
 const tabOf = (w, a) => (w.tabs ?? []).find((t) => t.id === a.panelId || (a.surfaceId && t.surfaceId === a.surfaceId));
 // A tool that runs in a tab while cmux has no live agent for it (cmux can lose its record of a session that runs): the
 // watcher names the tool ("tool codex"), so the tab gets an agent here. It is idle, or what the watcher says (lookOf);
-// cmux reported no time, so it has none. A Claude Code session that moved to the background is such a case too.
+// cmux reported no time, so it has the watcher's ("since") or none. A Claude Code session that moved to the background
+// is such a case too. The watcher's time also wins over the time of an agent that cmux lists: cmux can miss a pause.
 function agentsOf(w) {
-  const agents = w.agents ?? [];
-  const taken = new Set(agents.filter((a) => a.status !== "ended").map((a) => tabOf(w, a)?.id));
   const models = sessionsOf(w);
+  const timed = (a, since) => (since ? { ...a, sinceEpoch: since, lastActivityAt: since } : a);
+  const agents = (w.agents ?? []).map((a) => (a.status === "ended" ? a : timed(a, sessFields(models, tabOf(w, a)).since)));
+  const taken = new Set(agents.filter((a) => a.status !== "ended").map((a) => tabOf(w, a)?.id));
   return [...agents, ...(w.tabs ?? []).flatMap((t) => {
     const s = sessFields(models, t);
-    return s.tool && !s.ended && !taken.has(t.id) ? [{ id: "tool:" + t.id, status: "idle", panelId: t.id, kind: s.tool, title: "", directory: "" }] : [];
+    return s.tool && !s.ended && !taken.has(t.id) ? [timed({ id: "tool:" + t.id, status: "idle", panelId: t.id, kind: s.tool, title: "", directory: "" }, s.since)] : [];
   })];
 }
 function onePerTab(w, agents = agentsOf(w)) {
@@ -285,6 +287,8 @@ function sessionsOf(w) {
         const m = /^state (working|idle|needs_input)$/.exec(f);
         if (m) s.state = m[1];
       }
+      // "since 1797935044": epoch seconds when that state started. Another form is left out.
+      else if (f.startsWith("since ")) { const m = /^since ([1-9]\d{8,11})$/.exec(f); if (m) s.since = Number(m[1]); }
       else if (f.startsWith("asked ")) {
         // "asked 1797935044": epoch seconds when the session started waiting (e.g. Antigravity DB).
         const m = /^asked ([1-9]\d{8,11})$/.exec(f);
@@ -1701,7 +1705,7 @@ const chip = (labelFn, countFn, activeFn, onTapFn, colorFn, dotFn) =>
     Text(labelFn).font(11).monospaced().weight("medium").lineLimit(1).fixedSize().color(() => (activeFn() ? "primary" : colorFn?.() ?? TEXT2)),
     ...(countFn ? [Text(countFn).font(10).monospaced().lineLimit(1).fixedSize().color(META)] : []),
   ])
-    .paddingHorizontal(10).paddingVertical(5).frame({ minHeight: 24 }).cornerRadius(12)
+    .paddingHorizontal(9).paddingVertical(5).frame({ minHeight: 24 }).cornerRadius(12)
     .background(() => (activeFn() ? (colorFn?.() ? colorFn() + "40" : "#FFFFFF26") : "#FFFFFF0F"))
     .hoverBackground("#FFFFFF1A")
     .onTap(onTapFn);
@@ -2489,14 +2493,14 @@ const acctChip = (a) =>
 const anyChip = (it) => (it().acct ? acctChip(it) : filterChip(it));
 const resetChip = () =>
   Text("✕ Reset").font(11).monospaced().weight("medium").lineLimit(1).fixedSize().color(ORANGE)
-    .paddingHorizontal(10).paddingVertical(5).cornerRadius(12)
+    .paddingHorizontal(9).paddingVertical(5).cornerRadius(12)
     .background("#FFFFFF0F").hoverBackground("#FFFFFF1A")
     .onTap(resetView);
 // cmux does not wrap a row, and a row wider than the sidebar cuts the panel at both edges. So the chips are packed
 // by an estimate of their width (11 pt monospaced, about 6.7 pt a character) into a first row of 280 pt at most,
 // the space of the narrowest sidebar (300 pt); the rest goes to a second row.
 const CHIP_ROW = 280;
-const chipW = (label, count, dot) => 24 + 6.7 * String(label).length + (count ? 4 + 6.1 * String(count).length : 0) + (dot ? 10 : 0);
+const chipW = (label, count, dot) => 22 + 6.7 * String(label).length + (count ? 4 + 6.1 * String(count).length : 0) + (dot ? 10 : 0);
 // The chips keep their order: a chip that does not fit starts the next row. Row 0 always exists.
 const packChips = (items, widthOf, reserved) => {
   const rows = [[]];
