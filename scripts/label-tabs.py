@@ -978,6 +978,9 @@ def ended_tabs(by_id, busy, past):
         if key in busy:
             continue
         old = ENDED_SOURCE.match(title)
+        # A bracket with no text after it is a label only when it says "ended" or has the name of the tab's session.
+        if old and old.end() == len(title) and not title.endswith(" ended]") and old.group(1) != kept.get(key, ["", ""])[1]:
+            old = None
         if not old or (key not in kept and not re.fullmatch(DERIVED_NAME, old.group(1))):
             kept.pop(key, None)
             continue
@@ -2696,7 +2699,7 @@ def _agy_format_steps(raw_steps):
 
 def _agy_state_new(real_path):
     st = inside_new()
-    st.update({"v": 1, "p": real_path, "raw_model": "", "model": "", "tok": 0, "ctx": None,
+    st.update({"v": 2, "p": real_path, "raw_model": "", "model": "", "tok": 0, "ctx": None,
                "prompt": "", "next": "", "cmd": "", "said": "", "comp": 0, "steps": "", "wrote": []})
     return st
 
@@ -2705,7 +2708,7 @@ def _agy_state_load(cache_path, real_path, size):
     try:
         with open(cache_path) as fh:
             old = json.loads(fh.read(600000))
-        if not isinstance(old, dict) or old.get("v") != 1 or old.get("p") != real_path:
+        if not isinstance(old, dict) or old.get("v") != 2 or old.get("p") != real_path:
             return None
         offset = int(old["o"])
         if offset < 0 or offset > size:
@@ -3318,14 +3321,15 @@ def main():
     set_models(tree, models, strip_segments(board_runs))
     set_needs_you({workspace: ", ".join(sorted(items))[:120] for workspace, items in waiting.items()})
 
-    # A label to strip: a derived name ("api-3f") or the name of a live or ended session (the owner can rename a
-    # session to any text). One or more in a row, also with no title after it, so a title that got the same label twice
-    # is repaired. An ended name that was missing here put one more label on its title at each pass.
-    known = "|".join([DERIVED_NAME] + [re.escape(name) for name, *_rest in [*names.values(), *ended.values()]])
-    old_label = re.compile(rf"^(\[(?:{known})(?: [!?]| ended)?\](?: |$))+")
+    # A label to strip: a derived name ("api-3f") or the name of a live session (the owner can rename a session to any
+    # text). One or more in a row, also with no title after it, so a title that got the same label twice is repaired.
+    known = "|".join([DERIVED_NAME] + [re.escape(name) for name, *_rest in names.values()])
     titles = {}  # surface id -> the title that the tab has after this pass
     for key, (ref, title, _workspace) in by_id.items():
-        bare = old_label.sub("", title)
+        # A tab that gets a label also loses each "[... ended]", and an ended tab its own name: with these missing here,
+        # each pass put one more label on the title. In any other tab such a bracket is the owner's text.
+        own = "|[^\\]]+ ended" if key in labels else f"|[^\\]]+ ended|{re.escape(ended[key][0])}" if key in ended else ""
+        bare = re.sub(rf"^(\[(?:(?:{known})(?: [!?]| ended)?{own})\](?: |$))+", "", title)
         if key in labels:
             wanted = f"{labels[key]} {bare}".rstrip()
         elif key in ended:

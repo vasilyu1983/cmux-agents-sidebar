@@ -1096,6 +1096,10 @@ check("the view by state shows a step for the owner in NEEDS YOU only; a card th
 // The owner answers most steps within an hour. The few waits of more than a day stood on top, as the longest wait is first.
 const DAY = 86400;
 const oldWaits = (over = {}) => { const d = ownerData(over); for (const a of d[0].agents) { if (a.id === "e-run") a.lastActivityAt = EPOCH - 4 * DAY; if (a.id === "e-cut") a.lastActivityAt = EPOCH - DAY - 60; } return d; };
+check("a step that starts with a contraction keeps its first word", () => {
+  ctx.__setData("workspaces", JSON.stringify(ownerData({ "e-run": "next you'll run the tests" })));
+  must(rowText("e-run").includes("you'll run the tests"), "the step lost a part of a word: " + rowText("e-run").join(" | "));
+});
 check("a wait of more than a day leaves the cards for one line, stays in its group, and is a card again on a click, a filter or a search", () => {
   ctx.__setData("workspaces", JSON.stringify(oldWaits()));
   const line = () => withText((t) => t === "2 older than a day");
@@ -1113,7 +1117,7 @@ check("a wait of more than a day leaves the cards for one line, stays in its gro
   tap(withText((t) => t === "4 need you")[0]);
   const field = reachable().find((n) => n.type === "textfield" && n.props.placeholder === "Search agents");
   ctx.__dispatch(field.id, "edit", JSON.stringify({ text: "e-run" }));
-  must(line().length === 0 && withText((t) => t === "[e-run]").length === 1, "a search does not find an old wait");
+  must(line().length === 0 && withText((t) => t === "[e-run]").length === 1 && isCard("e-run"), "a search does not show an old wait as a card");
   ctx.__dispatch(field.id, "edit", JSON.stringify({ text: "" }));
   // Just under a day is not older than a day.
   const d = oldWaits();
@@ -1161,12 +1165,13 @@ check("the compaction pill shows from 10; below it the details give the count an
 check("a title without the host text of the tool; long times in days and hours; no time on a tab that cmux has no record of", () => {
   ctx.__setData("workspaces", JSON.stringify([{
     id: "ws-host", title: "ignored", directory: "/work/host", color: "#336699", selected: true, unread: 0,
-    description: ["/work/host", "@home: " + HOME, "t-1: sonnet · title Fix the login form", "t-2: sonnet", E(3) + ": ended · sess not-an-id · dir /tmp/x"].join(" | "),
-    tabs: [tab(1, "[t-1] [my-mac-of-demo] Claude Code", { id: E(1) }), tab(2, "[t-2] [a-b] Review the diff", { id: E(2) }), tab(3, "[t-3 ended] Old work", { id: E(3) })],
-    agents: [agent("t-1", E(1), "working", "claude", { sinceEpoch: EPOCH - 3 * DAY - 15 * 3600 }), agent("t-2", E(2), "idle", "claude")], prs: [],
+    description: ["/work/host", "@home: " + HOME, "t-1: sonnet · title Fix the login form", "t-2: sonnet", "t-4: sonnet", E(3) + ": ended · sess not-an-id · dir /tmp/x"].join(" | "),
+    tabs: [tab(1, "[t-1] [my-mac-of-demo] Claude Code", { id: E(1) }), tab(2, "[t-2] [a-b] Review the diff", { id: E(2) }), tab(3, "[t-3 ended] Old work", { id: E(3) }), tab(4, "[t-4] [fix-the-login-form] now", { id: E(4) })],
+    agents: [agent("t-1", E(1), "working", "claude", { sinceEpoch: EPOCH - 3 * DAY - 15 * 3600 }), agent("t-2", E(2), "idle", "claude"), agent("t-4", E(4), "idle", "claude")], prs: [],
   }]));
   must(withText((t) => t.includes("my-mac-of-demo")).length === 0 && rowText("t-1").includes("Fix the login form"), "the host text shows, or the session title does not replace it: " + rowText("t-1").join(" | "));
   must(rowText("t-2").includes("[a-b] Review the diff"), "a short part in brackets that the owner wrote was dropped: " + rowText("t-2").join(" | "));
+  must(rowText("t-4").includes("[fix-the-login-form] now"), "a long part in brackets that the owner wrote was dropped: " + rowText("t-4").join(" | "));
   must(rowText("t-1").includes("3d 15h"), "87 hours do not read 3d 15h: " + rowText("t-1").join(" | "));
   must(!rowText("t-3 ended").some((t) => /^\d+[smhd]/.test(t)), "a tab with no record has a time: " + rowText("t-3 ended").join(" | "));
 });
@@ -1533,6 +1538,22 @@ check("a tab whose session has gone shows as an ended row, also with no cmux rec
   tap(copy[0]);
   must(clipboard.includes("cd '~/work/my app' && CLAUDE_CONFIG_DIR=~/.claude-work claude --resume " + SID), "Copy wrote " + JSON.stringify(clipboard.slice(-1)));
   tap(tapTarget(withText((t) => t === "ended")[0]));
+  ctx.__setData("workspaces", JSON.stringify(workspaces));
+});
+
+check("Close Safe Tabs takes only the tabs of the account that is chosen, also those that the list leaves out", () => {
+  const gone = (n, acct) => T(n) + ": ended · sess 11111111-2222-3333-4444-55555555555" + n + " · dir ~/x · last /tmp/lane-" + n + " · gone · safe · acct " + acct;
+  ctx.__setData("workspaces", JSON.stringify([{
+    id: "ws-accts", title: "ignored", directory: "/work/accts", color: "#336699", selected: true, unread: 0,
+    description: ["/work/accts", "@home: " + HOME, "k-1: sonnet · acct home", "k-2: sonnet · acct office", gone(3, "home"), gone(4, "office")].join(" | "),
+    tabs: [tab(1, "[k-1] t"), tab(2, "[k-2] t"), tab(3, "[k-3 ended] t"), tab(4, "[k-4 ended] t")],
+    agents: [agent("k-1", T(1), "working", "claude"), agent("k-2", T(2), "working", "claude")], prs: [],
+  }]));
+  const chip = () => tapTarget(withText((t) => t === "office").find((n) => parentOf(n.id)?.children.map(node).some((c) => c?.props.text === "1")));
+  must(withText((t) => t === "Close Safe Tabs (2)").length === 1, "the two safe tabs are not both offered without a filter");
+  tap(chip());
+  must(withText((t) => t === "Close Safe Tabs (1)").length === 1 && withText((t) => t === "Yes, close all 1: k-4").length === 1, "the item closes a tab of an account that the filter hides");
+  tap(tapTarget(withText((t) => t === "✕ Reset")[0]));
   ctx.__setData("workspaces", JSON.stringify(workspaces));
 });
 

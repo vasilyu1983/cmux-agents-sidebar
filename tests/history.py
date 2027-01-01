@@ -733,6 +733,11 @@ check("the tab file keeps ids, names and paths only, readable by the owner only"
 renamed = dict(tabs, S1=("surface:1", "my notes", "workspace:1"))
 check("a tab that the owner renamed is let go", "S1" not in watcher.ended_tabs(renamed, set(), [])
       and json.load(open(watcher.TABS_FILE)) == {})
+bare = lambda title, entry: (write(watcher.TABS_FILE, json.dumps(entry)), watcher.ended_tabs({"S1": ("surface:1", title, "workspace:1")}, set(), []))[1]
+mine = {"S1": [SID_A, "api-3f", "/src/api", "/x/.claude"]}
+check("a title that is only a bracket is a label when it says ended or has the name of the tab's session, else it is the owner's",
+      bare("[notes]", mine) == {} and bare("[sprint-24]", {}) == {}
+      and bare("[api-3f]", mine)["S1"][0] == "api-3f" and bare("[api-3f ended]", {})["S1"][0] == "api-3f")
 check("an ended label is read back as the same name", watcher.ENDED_SOURCE.match("[api-3f ended] Bricks").group(1) == "api-3f")
 check("the panel part of an ended tab has its session, title and folders, and no separator of the description",
       watcher.ended_part("S2", SID_B, "Docs | cleanup", "/src/app", "/x/.claude-work")
@@ -919,8 +924,10 @@ e2e_tree = {"windows": [{"ref": "workspace:1", "description": "/work", "panes": 
     {"ref": f"surface:{n}", "id": tab_id(n), "title": title} for n, title in (
         (1, "t1"), (2, "t2"), (3, "t3"), (4, "t4"),
         # Two tabs of ended sessions whose name is not a derived one ("api-3f"): the label stands twice, and alone.
-        (5, "[notes-work-abcd ended] [notes-work-abcd ended] user@host:~"), (6, "[notes-work-abcd ended]"))]}]}
-write(watcher.TABS_FILE, json.dumps({tab_id(n): ["", "notes-work-abcd", "", ""] for n in (5, 6)}))
+        (5, "[notes-work-abcd ended] [notes-work-abcd ended] user@host:~"), (6, "[notes-work-abcd ended]"),
+        # A tab with no session whose own title starts with the same name, and a tab with the label of an older session.
+        (7, "[notes-work-abcd] my own title"), (8, "[my older run ended] [notes-work-abcd ended] user@host:~"))]}]}
+write(watcher.TABS_FILE, json.dumps({tab_id(n): ["", "notes-work-abcd", "", ""] for n in (5, 6, 8)}))
 described, renamed = [], []
 class Ran:
     def __init__(self, out=""):
@@ -980,7 +987,9 @@ check("a whole pass lists the AACC workers that wait for the owner's Start, with
                             f"{'6' * 12}=codex=1800000000=shop api=Lead put away")
 # Each pass put one more label on such a title: one live title had grown to 43,000 characters.
 check("a whole pass gives an ended tab one label, whatever its name, and leaves a title that is right alone",
-      [r for r in renamed if r[0] in ("surface:5", "surface:6")] == [("surface:5", "[notes-work-abcd ended] user@host:~")])
+      [r for r in renamed if r[0] in ("surface:5", "surface:6", "surface:8")]
+      == [("surface:5", "[notes-work-abcd ended] user@host:~"), ("surface:8", "[notes-work-abcd ended] user@host:~")])
+check("a whole pass does not take the name of an ended session out of the title of another tab", "surface:7" not in dict(renamed))
 check("a whole pass keeps which session leads an AACC card, from the wait command in its tab",
       json.load(open(os.path.join(e2e_home, "starts.json"))).get("aacc") == {"a" * 12: "aaaaaaaa" + SID[8:]})
 check("a whole pass puts the git overlap on both sessions and on the Codex tab",
@@ -1159,6 +1168,13 @@ with open(agy_tr_path, "a") as fh:
         fh.write(json.dumps({"type": "GENERIC", "status": "ERROR", "exit_code": 1, "content": "fail"}) + "\n")
     fh.write(json.dumps({"type": "PLANNER_RESPONSE", "content": "Blocked: no access"}) + "\n")
 tr2 = watcher.agy_transcript(agy_tr_cid, root=agy_full_box)
+# A cache file from before the state word was kept: the transcript is read again, or an idle session gets no word.
+with open(agy_cache_file) as fh:
+    agy_old = json.load(fh)
+del agy_old["said"]
+write(agy_cache_file, json.dumps(dict(agy_old, v=1)))
+check("an Antigravity cache file of an older version is read again from the start of the transcript",
+      watcher.agy_transcript(agy_tr_cid, root=agy_full_box)["said"] == "blocked")
 with open(agy_tr_path, "a") as fh:
     fh.write(json.dumps({"type": "USER_INPUT", "content": "<USER_REQUEST>\nretry it\n</USER_REQUEST>"}) + "\n")
 check("an Antigravity reply gives its state word, and a new request clears it",

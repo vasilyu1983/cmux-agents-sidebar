@@ -116,7 +116,7 @@ const stepTag = (next) => {
 };
 // The step without the words that its card says already: "you run git push" after the tag "run" reads "git push".
 const stepText = (next, tag) => {
-  const s = String(next ?? "").replace(/^(?:you|the owner|owner)\b[\s:,]*/i, "");
+  const s = String(next ?? "").replace(/^(?:you|the owner|owner)\b(?!['’])[\s:,]*/i, "");
   const m = /^([a-z]+):?\s+(.+)$/i.exec(s);
   return (m && m[1].toLowerCase() === tag ? m[2] : s) || String(next ?? "");
 };
@@ -750,11 +750,14 @@ const view = computed(() => {
       // "Finished, not seen": the turn ended and the tab has output that the owner has not looked at, or the panel saw
       // the turn end while another tab had the focus (unseenTabs).
       sess.done = sess.look === "idle" && (Boolean(tab?.hasUnread) || (Boolean(tab?.id) && unseenTabs().split(",").includes(tab.id)));
+      // The account of the row: a listed one, or the primary for a tool that can have several.
+      const who = sess.acct || (/claude|codex/.test(String(a.kind ?? "")) ? accountMarks().primary : "");
       // A helper run leaves an ended tab whose lane folder is gone: nothing to read and nothing to lose, and a dozen of
       // them hid the live rows. It shows with Ended, in a search, when it has the focus or a pin; "Close Safe Tabs" has it.
       if (sess.look === "ended" && sess.gone && sess.safe && !showEnded() && !query().trim() && !(w.selected && tab?.focused)
           && !isPinned(w, { sid: sess.sid, sessName: sessionName(tabTitle) })) {
-        leftovers.push({ name: sessionName(tabTitle) || tabTitle, surfaceId: tab?.surfaceId || a.panelId });
+        // The filters count here as for a row: "Close Safe Tabs" never takes a tab that they hide.
+        if ((!acctFilter() || who === acctFilter()) && (!filter() || chipHit(filter(), a, sess, epoch))) leftovers.push({ name: sessionName(tabTitle) || tabTitle, surfaceId: tab?.surfaceId || a.panelId });
         continue;
       }
       const agentsWait = onAgents(a, sess);
@@ -762,8 +765,6 @@ const view = computed(() => {
       // Every row has the same two lines, so a row keeps its height when its state changes and the list does not jump.
       const settled = (sess.look === "idle" && !sess.done) || sess.look === "ended";
       const stalled = /^\[[^\]]* \?\]/.test(tabTitle);
-      // The account of the row: a listed one, or the primary for a tool that can have several.
-      const who = sess.acct || (/claude|codex/.test(String(a.kind ?? "")) ? accountMarks().primary : "");
       if (who) accts[who] = (accts[who] ?? 0) + 1;
       if (acctFilter() && who !== acctFilter()) continue;
       for (const id of Object.keys(chips)) if (chipHit(id, a, sess, epoch)) chips[id] += 1;
@@ -2119,9 +2120,9 @@ const titleParts = (entry) => {
   const isGeneric = (s) => !s || [a.name, a.kind, "Claude Code", "Terminal", "agy", "antigravity"].some((x) => x && String(x).toLowerCase() === s.toLowerCase())
     || /^(?:[\w.-]+@[\w.-]+|[A-Z_][A-Z0-9_]*=\S)/.test(s);
   if (!m) return { name: ask && isGeneric(t) ? ask : t, rest: "" };
-  // Claude Code puts the name of the Mac before its own title ("[name] [my-mac-of-demo] Claude Code"): it says nothing here.
-  const own = m[2].replace(/^\[[a-z0-9]+(?:-[a-z0-9]+){3,}\] ?/i, "");
-  const rest = isGeneric(own) ? ask : own;
+  // A tool can put the name of the Mac before its own ("[name] [my-mac-of-demo] Claude Code"): it says nothing here. With
+  // other words after it, the bracket is a part of the title.
+  const rest = isGeneric(m[2].replace(/^\[[a-z0-9]+(?:-[a-z0-9]+){3,}\] ?/i, "")) ? ask : m[2];
   return { name: m[1], rest: "[" + rest + "]" === m[1] ? "" : rest };
 };
 // The first line of a row: dot, name, unread mark, then subagents, time and the detail mark. An old settled row
