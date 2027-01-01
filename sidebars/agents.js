@@ -1624,9 +1624,13 @@ function sendReport(row) {
 // a parameter, never into the command, and the two ids are checked. The tab closes when the viewer is open, and stays
 // with the error when it is not. SWIFT_DETERMINISTIC_HASHING: without it "cmux diff" of cmux 0.65.2 fails at random
 // with "Broken pipe" (manaflow-ai/cmux issue 40251; report-send.sh says why).
+// "cmux diff" runs the programs that a repo's own git config names (fsmonitor and textconv: seen in a test, and git runs a
+// filter the same way). A clone has none, an unpacked folder can. Such a repo is not opened; the tab names the settings.
+const OWN_PROGRAMS = 'git config --show-scope --name-only --get-regexp "^(core[.]fsmonitor|diff[.].*[.]textconv|filter[.].*[.](clean|process))" | grep -E "^(local|worktree)"';
+const NOT_OPENED = 'cd; echo "Show Changes did not open this repo: its own git config names a program that the diff would run (above)."';
 function showChanges(row) {
   if (!row.repo || !ID.test(row.wsId) || !ID.test(row.tabId)) return;
-  const run = "SWIFT_DETERMINISTIC_HASHING=1 cmux diff --branch --workspace " + row.wsId + " --surface " + row.tabId + ' --cwd "$PWD" --focus true && exec cmux close-surface --surface "$CMUX_SURFACE_ID" --force; ';
+  const run = "if " + OWN_PROGRAMS + "; then " + NOT_OPENED + "; else SWIFT_DETERMINISTIC_HASHING=1 cmux diff --branch --workspace " + row.wsId + " --surface " + row.tabId + ' --cwd "$PWD" --focus true && exec cmux close-surface --surface "$CMUX_SURFACE_ID" --force; fi; ';
   cmux("surface.create", { workspace_id: row.wsId, focus: true, working_directory: row.repo, initial_command: '"$SHELL" -lic \'' + run + STAY_SHELL + "'" });
 }
 // Open Packet: a tab that shows the packet in less, read-only (LESSSECURE turns off its editor and shell commands),

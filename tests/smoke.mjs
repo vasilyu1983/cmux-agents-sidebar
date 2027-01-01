@@ -1779,8 +1779,10 @@ check("Show Changes runs one fixed command in the session's repo, and a session 
   const calls = cmuxCalls().slice(before);
   must(calls.length === 1 && calls[0].method === "surface.create" && calls[0].params.workspace_id === WS
     && calls[0].params.working_directory === HOME + "/work/shop app", "Show Changes: " + JSON.stringify(calls));
-  must(calls[0].params.initial_command.startsWith("\"$SHELL\" -lic 'SWIFT_DETERMINISTIC_HASHING=1 cmux diff --branch --workspace " + WS + " --surface " + W(1)
-    + " --cwd \"$PWD\" --focus true && exec cmux close-surface --surface \"$CMUX_SURFACE_ID\" --force; exec env "), "command: " + calls[0].params.initial_command);
+  // The check of the repo's own git config comes before the viewer: "cmux diff" runs the programs that it names.
+  must(calls[0].params.initial_command.startsWith("\"$SHELL\" -lic 'if git config --show-scope --name-only --get-regexp \"^(core[.]fsmonitor|diff[.].*[.]textconv|filter[.].*[.](clean|process))\" | grep -E \"^(local|worktree)\"; then cd; echo ")
+    && calls[0].params.initial_command.includes("; else SWIFT_DETERMINISTIC_HASHING=1 cmux diff --branch --workspace " + WS + " --surface " + W(1)
+    + " --cwd \"$PWD\" --focus true && exec cmux close-surface --surface \"$CMUX_SURFACE_ID\" --force; fi; exec env "), "command: " + calls[0].params.initial_command);
   ctx.__setData("workspaces", JSON.stringify(workspaces));
 });
 
