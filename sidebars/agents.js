@@ -173,15 +173,15 @@ function foldAll(fold) {
 // wins, then the newest, then the first in the list. An ended record is never picked. The rows and the hive use this.
 const tabOf = (w, a) => (w.tabs ?? []).find((t) => t.id === a.panelId || (a.surfaceId && t.surfaceId === a.surfaceId));
 // A tool that runs in a tab while cmux has no live agent for it (cmux can lose its record of a session that runs): the
-// watcher names the tool ("tool codex"), so the tab gets an agent here. It is idle, or what its screen says (lookOf);
-// cmux reported no time, so it has none.
+// watcher names the tool ("tool codex"), so the tab gets an agent here. It is idle, or what the watcher says (lookOf);
+// cmux reported no time, so it has none. A Claude Code session that moved to the background is such a case too.
 function agentsOf(w) {
   const agents = w.agents ?? [];
   const taken = new Set(agents.filter((a) => a.status !== "ended").map((a) => tabOf(w, a)?.id));
   const models = sessionsOf(w);
   return [...agents, ...(w.tabs ?? []).flatMap((t) => {
-    const s = models[String(t.id ?? "").toUpperCase()];
-    return s?.tool && !s.ended && !taken.has(t.id) ? [{ id: "tool:" + t.id, status: "idle", panelId: t.id, kind: s.tool, title: "", directory: "" }] : [];
+    const s = sessFields(models, t);
+    return s.tool && !s.ended && !taken.has(t.id) ? [{ id: "tool:" + t.id, status: "idle", panelId: t.id, kind: s.tool, title: "", directory: "" }] : [];
   })];
 }
 function onePerTab(w, agents = agentsOf(w)) {
@@ -212,7 +212,9 @@ const COMMANDS = [
 ];
 const commandsOf = (a) => {
   const tool = (String(a?.kind ?? "") + " " + String(a?.name ?? "")).toLowerCase();
-  return COMMANDS.find((c) => tool.includes(c.match)) ?? {};
+  const found = COMMANDS.find((c) => tool.includes(c.match)) ?? {};
+  // A row that cmux does not report (agentsOf) can be one pass old: a prompt can be open there by now, so copy only.
+  return String(a?.id ?? "").startsWith("tool:") ? { ...found, send: false } : found;
 };
 // Types a command into the tab of an idle session and submits it (a line end submits; measured 2026-11-14).
 // A session that works or waits is left alone: there the text could answer a prompt.

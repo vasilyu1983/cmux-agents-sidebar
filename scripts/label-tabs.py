@@ -175,6 +175,7 @@ BRIEF = re.compile(r"[Rr]ead and follow\s+`?([^\s`'\"]+\.md)\b")
 # The name in an old label, so a tab whose session has gone keeps it: "[api-3f]", "[api-3f !]", "[api-3f ended]".
 ENDED_SOURCE = re.compile(r"^\[([^\]]+?)(?: [!?]| ended)?\](?: |$)")
 SESSION_HOMES = {}  # session id -> the Claude Code folder that holds its record
+HEADLESS = set()  # pids of Claude Code runs without a screen ("claude -p"): a program starts them in the tab of its shell
 SESSION_TITLES = {}  # session id -> the title of the session, for the names on the views page
 KINDS = ("tool results", "your messages", "replies", "thinking", "attachments")  # parts of the context, in this order
 EDIT_TOOLS = ("Edit", "Write", "NotebookEdit")
@@ -711,6 +712,7 @@ def homes(tool, usual):
 
 def claude_names():
     names, newest, places = {}, {}, {}
+    parked, jobs = {}, {}  # pid of a tab -> the job id of its session in the background; that job id -> the pid that runs it
     prs = open_prs()
     for home, account in homes("claude", "~/.claude"):
         for path in glob.glob(os.path.join(home, "sessions", "*.json")):
@@ -727,6 +729,12 @@ def claude_names():
             if newest.get(session["pid"], -1) > at:
                 continue
             newest[session["pid"]] = at
+            if session.get("entrypoint") == "sdk-cli":
+                HEADLESS.add(session["pid"])
+            if session.get("parkedJobId"):
+                parked[session["pid"]] = str(session["parkedJobId"])
+            elif session.get("kind") == "bg" and session.get("jobId"):
+                jobs[str(session["jobId"])] = session["pid"]
             waits = session.get("waitingFor") or "input" if session.get("status") == "waiting" else None
             since = session.get("statusUpdatedAt")
             names[session["pid"]] = (session["name"], waits, session.get("status") == "busy" and quiet(session, home),
@@ -744,6 +752,15 @@ def claude_names():
                     fields.append(f"ahead {min(ahead, 999)}")
                 if branch and branch not in SHARED_BRANCHES:
                     places.setdefault((cwd, branch), {})[session["pid"]] = fields
+    # A session that moved to the background has two records: the one of its tab keeps the values from before the move.
+    # The tab gets the live record. cmux does not report such a session, so its part names the tool and the state.
+    for pid, job in parked.items():
+        if job in jobs:
+            names[pid] = names.pop(jobs.pop(job))
+            _name, waits, _stalled, fields, status, since, _sid = names[pid]
+            fields += ["tool claude"] + ([f"state {status}"] if status else []) + ([f"asked {int(since / 1000)}"] if waits and since else [])
+            for group in places.values():
+                group.pop(pid, None)
     # Two live sessions in one folder on one work branch: both get "dup".
     for group in places.values():
         if len(group) > 1:
@@ -3276,7 +3293,7 @@ def main():
             for tool, account, folder in ACCOUNTS:
                 if tool == "codex" and folder == place:
                     TAB_ACCOUNTS[key] = account
-        if pid in names and "claude" in command.split(" ", 1)[0]:
+        if pid in names and pid not in HEADLESS and "claude" in command.split(" ", 1)[0]:
             name, waits, stalled, model, status, since, sid = names[pid]
             live.append((key, name, waits, stalled, model, status, since))
             past.append((key, sid, name, status, model))

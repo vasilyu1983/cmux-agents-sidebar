@@ -1572,6 +1572,25 @@ check("a tool that runs in a tab has one row, also when cmux has no live agent f
   must(row().length === 0, "a tab with no tool in it has a row");
   ctx.__setData("workspaces", JSON.stringify(workspaces));
 });
+check("a Claude Code session that moved to the background keeps its row", () => {
+  // Seen on a real Mac: cmux stops reporting such a session, and its tab, which still shows it, had no row.
+  const show = (part, agents = []) => ctx.__setData("workspaces", JSON.stringify([{
+    id: "ws-moved", title: "ignored", directory: "/work/app", color: "#336699", selected: true, unread: 0,
+    description: ["/work/app", "@home: " + HOME, "moved plan: Fable 5.2 high · " + part + " · ctx 20%"].join(" | "),
+    tabs: [tab(1, "[moved plan] Plan the work", { id: E(1) })], agents, prs: [],
+  }]));
+  const rows = () => withText((t) => t === "Plan the work").map(tapTarget).filter((n) => n && n.props.cornerRadius === 10);
+  show("tool claude · state working", [agent("run-1", E(1), "ended", "claude", { lastActivityAt: EPOCH - DAY })]);
+  must(rows().length === 1 && withText((t) => t === "1 working").length === 1, "no row, or not as working: " + textOf().slice(0, 300));
+  show("tool claude · state needs_input · waits permission prompt · asked " + (EPOCH - 120));
+  must(withText((t) => t === "1 need you").length === 1, "its question does not reach NEEDS YOU: " + textOf().slice(0, 300));
+  // Its state comes from a file, one pass old at most: a typed command could answer a prompt that opened since then.
+  show("tool claude · state idle");
+  must(withText((t) => t === "Copy /compact").length === 1 && withText((t) => t === "Send /compact").length === 0, "the menu types into its tab");
+  show("tool claude · state idle", [agent("run-2", E(1), "idle", "claude")]);
+  must(rows().length === 1 && withText((t) => t === "Send /compact").length === 1, "the session that cmux lists lost its row or its Send");
+  ctx.__setData("workspaces", JSON.stringify(workspaces));
+});
 check("a title that only repeats the session name stands once, also with the mark of a stalled session", () => {
   ctx.__setData("workspaces", JSON.stringify([{
     id: "ws-twice", title: "ignored", directory: "/work/twice", color: "#336699", selected: true, unread: 0,

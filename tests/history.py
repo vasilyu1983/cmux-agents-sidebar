@@ -913,11 +913,22 @@ for pid, name, sid, folder in ((201, "main-a1", "aaaaaaaa" + SID[8:], ov("ov-a")
     write(os.path.join(e2e_home, ".claude", "sessions", f"{pid}.json"),
           json.dumps({"name": name, "pid": pid, "sessionId": sid, "cwd": folder, "status": "busy"}))
 tab_id = lambda n: f"EEEEEEEE-0000-0000-0000-00000000000{n}"
+# Seen on a real Mac. Tab 9: its session moved to the background, so the process of the tab (203) keeps an old record and
+# the live one is of another process (204). Tab A: a shell where a program started "claude -p" (205), a run with no screen.
+moved_repo = tempfile.mkdtemp()
+subprocess.run(["git", "init", "-q", "-b", "lane/moved", moved_repo], check=True)
+for pid, record in ((203, {"name": "old-c3", "sessionId": "cccccccc" + SID[8:], "status": "busy", "kind": "interactive", "parkedJobId": "dddddddd"}),
+                    (204, {"name": "moved plan", "sessionId": "dddddddd" + SID[8:], "status": "waiting", "waitingFor": "permission prompt",
+                           "statusUpdatedAt": 1798800000123, "kind": "bg", "jobId": "dddddddd"}),
+                    (205, {"name": "sum-e5", "sessionId": "eeeeeeee" + SID[8:], "status": "busy", "kind": "interactive", "entrypoint": "sdk-cli"})):
+    write(os.path.join(e2e_home, ".claude", "sessions", f"{pid}.json"), json.dumps({"pid": pid, "cwd": moved_repo if pid != 205 else e2e_home, **record}))
 codex = subprocess.Popen(["sleep", "30"], cwd=ov("ov-w"))
 # Tab 4 runs OpenCode (a pid with no process: no folder); its screen shows only a pulse frame, which is busy for
 # OpenCode only, so "screen working" proves that the pass hands each tab's tool to screen_state.
 ps_text = "\n".join([f"201 ttys001 claude CMUX_SURFACE_ID={tab_id(1)}", f"202 ttys002 claude CMUX_SURFACE_ID={tab_id(2)}",
                      f"{codex.pid} ttys003 codex CMUX_SURFACE_ID={tab_id(3)}", f"999999 ttys004 opencode CMUX_SURFACE_ID={tab_id(4)}",
+                     f"203 ttys009 claude CMUX_SURFACE_ID={tab_id(9)}", f"204 ?? claude CMUX_SURFACE_ID={tab_id(9)}",
+                     f"205 ttys010 claude -p CMUX_SURFACE_ID={tab_id('A')}",
                      # main-a1 leads an AACC worker: the command that waits for it runs in the tab of main-a1.
                      f"999998 ttys001 /opt/bin/python3 -P -m aacc wait --lead {'a' * 12} --db /x/piano.db HOME=/x CMUX_SURFACE_ID={tab_id(1)} X=1"])
 # An earlier pass learned that main-a1 started the Codex worker in tab 3: days ago, so its launch line no longer counts.
@@ -937,7 +948,7 @@ aacc_board(watcher.AACC_DB, [
     ("d" * 12, '["start_workers"]', "2027-01-01")])
 e2e_tree = {"windows": [{"ref": "workspace:1", "description": "/work", "panes": [
     {"ref": f"surface:{n}", "id": tab_id(n), "title": title} for n, title in (
-        (1, "t1"), (2, "t2"), (3, "t3"), (4, "t4"),
+        (1, "t1"), (2, "t2"), (3, "t3"), (4, "t4"), (9, "t9"), ("A", "make ask"),
         # Two tabs of ended sessions whose name is not a derived one ("api-3f"): the label stands twice, and alone.
         (5, "[notes-work-abcd ended] [notes-work-abcd ended] user@host:~"), (6, "[notes-work-abcd ended]"),
         # A tab with no session whose own title starts with the same name, and a tab with the label of an older session.
@@ -1027,6 +1038,16 @@ check("a whole pass reads the OpenCode tab by its own busy rules, and the Codex 
       "screen working" in parts.get(tab_id(4), "") and "screen idle" in parts.get(tab_id(3), ""))
 check("a whole pass names the tool that runs in a tab, so the panel has a row for it when cmux lists no agent there",
       "tool opencode" in parts.get(tab_id(4), "").split(" · ") and "tool codex" in parts.get(tab_id(3), "").split(" · "))
+moved = parts.get("moved plan", "").replace(": ", " · ", 1).split(" · ")
+check("a whole pass gives a tab the session that moved to the background: its name, its id and its state now",
+      dict(renamed).get("surface:9") == "[moved plan !] t9" and "old-c3" not in parts
+      and {"sess dddddddd" + SID[8:], "waits permission prompt", "tool claude", "state needs_input", "asked 1798800000"} <= set(moved))
+check("the two records of a session that moved to the background are one session, not a duplicate", "dup" not in moved)
+check("a session that did not move has no state of its own: cmux reports it", not any(f.startswith(("state ", "tool ")) for f in parts.get("main-a1", "").split(" · ")))
+with open(os.path.join(e2e_home, "tabs.json")) as fh:
+    kept_tabs = json.load(fh)
+check("a whole pass leaves a tab alone where a program runs claude -p: no name, no part and no kept session",
+      "surface:A" not in dict(renamed) and "sum-e5" not in parts and tab_id("A") not in kept_tabs)
 check("a whole pass names the repo that each session and each tool tab works in, for Show Changes",
       [next((f for f in parts.get(who, "").replace(": ", " · ", 1).split(" · ") if f.startswith("repo ")), "") for who in ("main-a1", "main-b2", tab_id(3))]
       == ["repo " + os.path.realpath(ov(folder)) for folder in ("ov-a", "ov-b", "ov-w")])
