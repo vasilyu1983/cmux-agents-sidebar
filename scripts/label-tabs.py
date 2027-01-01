@@ -3303,6 +3303,8 @@ def main():
     # One part per tab: the panel keeps only the last part of one name.
     for key in sorted((set(states) - agy_keys) | {key for key in set(codex) | (set(tool_tabs) & set(marks)) if key in by_id and by_id[key][2]}):
         screen_fields = [f"screen {states[key]}"] if key in states else []
+        # The tool that runs here: cmux can have no live agent for the tab, and then the panel builds its row from this.
+        screen_fields += [f"tool {screen_keys[key]}"] if key in screen_keys else []
         if key in agy_pids and key in states:
             screen_fields.append(f"state {SCREEN_HIVE[states[key]]}")
         fields = screen_fields + codex.get(key, []) + (

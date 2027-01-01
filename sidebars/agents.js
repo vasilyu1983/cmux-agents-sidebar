@@ -169,9 +169,21 @@ function foldAll(fold) {
 // One agent record per tab: cmux can keep an older live record for the same tab. The record that waits or works
 // wins, then the newest, then the first in the list. An ended record is never picked. The rows and the hive use this.
 const tabOf = (w, a) => (w.tabs ?? []).find((t) => t.id === a.panelId || (a.surfaceId && t.surfaceId === a.surfaceId));
-function onePerTab(w) {
+// A tool that runs in a tab while cmux has no live agent for it (cmux can lose its record of a session that runs): the
+// watcher names the tool ("tool codex"), so the tab gets an agent here. It is idle, or what its screen says (lookOf);
+// cmux reported no time, so it has none.
+function agentsOf(w) {
+  const agents = w.agents ?? [];
+  const taken = new Set(agents.filter((a) => a.status !== "ended").map((a) => tabOf(w, a)?.id));
+  const models = sessionsOf(w);
+  return [...agents, ...(w.tabs ?? []).flatMap((t) => {
+    const s = models[String(t.id ?? "").toUpperCase()];
+    return s?.tool && !s.ended && !taken.has(t.id) ? [{ id: "tool:" + t.id, status: "idle", panelId: t.id, kind: s.tool, title: "", directory: "" }] : [];
+  })];
+}
+function onePerTab(w, agents = agentsOf(w)) {
   const best = new Map();
-  for (const a of w.agents ?? []) {
+  for (const a of agents) {
     if (a.status === "ended") continue;
     const tab = tabOf(w, a);
     const key = tab?.id ?? a.panelId ?? a;
@@ -605,7 +617,7 @@ const crew = computed(() => {
     const models = sessionsOf(w);
     for (const t of w.tabs ?? []) {
       const lead = byTab[String(t.id ?? "").toUpperCase()];
-      const a = (w.agents ?? []).find((x) => x.panelId === t.id && x.status !== "ended");
+      const a = agentsOf(w).find((x) => x.panelId === t.id && x.status !== "ended");
       // Only Claude Code and Antigravity tabs carry a session name; another worker goes by the name of its tool.
       const name = sessionName(t.title) || String(a?.kind ?? "");
       if (!lead || !leads[lead] || !name || name === lead) continue;
@@ -713,8 +725,9 @@ const view = computed(() => {
     const rows = [];
     const leftovers = [];  // ended tabs with nothing to lose, which the list leaves out
     const models = sessionsOf(w);
-    const winners = new Set(onePerTab(w).map((x) => x.a));
-    for (const a of [...(w.agents ?? []), ...endedTabs(w, models)]) {
+    const agents = agentsOf(w);
+    const winners = new Set(onePerTab(w, agents).map((x) => x.a));
+    for (const a of [...agents, ...endedTabs(w, models)]) {
       // The title of the tab that hosts the agent. label-tabs.py puts the session name there ("[api-3f] title"),
       // so the row shows which session it is, not only "Claude".
       const tab = tabOf(w, a);
@@ -723,7 +736,7 @@ const view = computed(() => {
       if (a.status !== "ended" && !winners.has(a)) continue;
       // An ended session in a tab that still hosts a live one is a helper run or an earlier session of that tab
       //. It shows only with the Ended toggle.
-      const liveInTab = (w.agents ?? []).some((b) => b !== a && b.status !== "ended" && b.panelId === a.panelId);
+      const liveInTab = agents.some((b) => b !== a && b.status !== "ended" && b.panelId === a.panelId);
       if (a.status === "ended" && !showEnded()
           && (liveInTab || epoch - (a.lastActivityAt ?? 0) > ENDED_VISIBLE_SECS)) continue;
       const ms = sessFields(models, tab);
@@ -2123,7 +2136,7 @@ const titleParts = (entry) => {
   // A tool can put the name of the Mac before its own ("[name] [my-mac-of-demo] Claude Code"): it says nothing here. With
   // other words after it, the bracket is a part of the title.
   const rest = isGeneric(m[2].replace(/^\[[a-z0-9]+(?:-[a-z0-9]+){3,}\] ?/i, "")) ? ask : m[2];
-  return { name: m[1], rest: "[" + rest + "]" === m[1] ? "" : rest };
+  return { name: m[1], rest: rest === sessionName(m[1]) ? "" : rest };
 };
 // The first line of a row: dot, name, unread mark, then subagents, time and the detail mark. An old settled row
 // shows its name dim.

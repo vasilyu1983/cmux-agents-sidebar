@@ -1008,6 +1008,8 @@ check("a whole pass puts the Codex Next line and cmd on its tab and writes their
       "next you run make sample-e2e-check · cmd make sample-e2e-check" in parts.get(tab_id(3), "") and leaked == [])
 check("a whole pass reads the OpenCode tab by its own busy rules, and the Codex tab by the common ones",
       "screen working" in parts.get(tab_id(4), "") and "screen idle" in parts.get(tab_id(3), ""))
+check("a whole pass names the tool that runs in a tab, so the panel has a row for it when cmux lists no agent there",
+      "tool opencode" in parts.get(tab_id(4), "").split(" · ") and "tool codex" in parts.get(tab_id(3), "").split(" · "))
 check("a whole pass marks the worker whose report was pasted, and its history row keeps its model",
       "report pasted" in parts.get("main-b2", "") and "report " not in parts.get("main-a1", "")
       and all(not str(r[4]).startswith("report") for r in (history_args[-1][0] if history_args else [None])))

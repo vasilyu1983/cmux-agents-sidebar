@@ -1541,6 +1541,44 @@ check("a tab whose session has gone shows as an ended row, also with no cmux rec
   ctx.__setData("workspaces", JSON.stringify(workspaces));
 });
 
+check("a tool that runs in a tab has one row, also when cmux has no live agent for that tab", () => {
+  // Seen on a real Mac: Codex ran in a tab for two days, cmux had lost its record, and the panel had no row for it.
+  const show = (part, agents) => ctx.__setData("workspaces", JSON.stringify([{
+    id: "ws-tool", title: "ignored", directory: "/work/tool", color: "#336699", selected: true, unread: 0,
+    description: ["/work/tool", "@home: " + HOME, E(1) + ": " + part].join(" | "),
+    tabs: [tab(1, "Assess the skill | app", { id: E(1) })], agents, prs: [],
+  }]));
+  const row = () => withText((t) => t === "Assess the skill | app").map(tapTarget).filter((n) => n && n.props.cornerRadius === 10);
+  const texts = () => subtree(row()[0]).map((n) => n.props.text);
+  const old = agent("run-1", E(1), "ended", "codex", { lastActivityAt: EPOCH - DAY });
+  for (const agents of [[], [old]]) {
+    show("screen idle · tool codex · ctx 20% · said done", agents);
+    must(row().length === 1, "no row for the tool, or more than one, with " + agents.length + " old records: " + textOf().slice(0, 300));
+    must(["20%", "done"].every((t) => texts().includes(t)), "the row has no context or state word: " + texts().join(" | "));
+    must(withText((t) => t === "codex").length === 1, "the group line does not name the tool that all its rows share");
+    must(!texts().some((t) => /^\d+[smhd]/.test(t ?? "")), "the row has a time that nobody measured: " + texts().join(" | "));
+    must(withText((t) => t === "1 idle").length === 1, "the head does not count it");
+  }
+  const before = cmuxCalls().length;
+  tap(row()[0]);
+  must(cmuxCalls().slice(before).some((c) => c.method === "surface.focus"), "a click does not go to the tab");
+  show("screen asks · tool codex", []);
+  must(withText((t) => t === "1 need you").length === 1 && row().length === 1, "a question on its screen does not reach NEEDS YOU");
+  show("screen idle · tool codex", [agent("run-2", E(1), "working", "codex")]);
+  must(row().length === 1 && withText((t) => t === "1 working").length === 1, "the agent that cmux lists does not win");
+  show("screen idle", []);
+  must(row().length === 0, "a tab with no tool in it has a row");
+  ctx.__setData("workspaces", JSON.stringify(workspaces));
+});
+check("a title that only repeats the session name stands once, also with the mark of a stalled session", () => {
+  ctx.__setData("workspaces", JSON.stringify([{
+    id: "ws-twice", title: "ignored", directory: "/work/twice", color: "#336699", selected: true, unread: 0,
+    description: ["/work/twice", "@home: " + HOME, "Focus drift: sonnet · title Focus drift"].join(" | "),
+    tabs: [tab(1, "[Focus drift ?] Claude Code", { id: E(1) })], agents: [agent("f-1", E(1), "working", "claude")], prs: [],
+  }]));
+  must(rowText("Focus drift ?").filter((t) => t === "Focus drift").length === 0, "the name stands twice: " + rowText("Focus drift ?").join(" | "));
+  ctx.__setData("workspaces", JSON.stringify(workspaces));
+});
 check("Close Safe Tabs takes only the tabs of the account that is chosen, also those that the list leaves out", () => {
   const gone = (n, acct) => T(n) + ": ended · sess 11111111-2222-3333-4444-55555555555" + n + " · dir ~/x · last /tmp/lane-" + n + " · gone · safe · acct " + acct;
   ctx.__setData("workspaces", JSON.stringify([{
