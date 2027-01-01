@@ -1714,16 +1714,15 @@ check("a packet makes no READY TO LAUNCH block or card", () => {
   ctx.__setData("workspaces", JSON.stringify(workspaces));
 });
 
-// Report back: a worker launched from a packet links to its lead; a report gets "Paste report into <lead>", which
-// runs only report-send.sh with five ids in a tab of its own. No lead session id, a lead name on two tabs or no
-// report gives no item (fail closed); a pasted report leaves the lead's count.
-check("a launched worker shows its lead, and Paste report runs only report-send.sh with ids", () => {
-  const P = "/private/tmp/claude/session-prompts-demo.md", H = "0123456789abcdef";
+// Report back: a worker stands under its lead; a report gets "Paste report into <lead>", which runs only report-send.sh
+// with five ids in a tab of its own. No lead session id, a lead name on two tabs or no report gives no item (fail
+// closed: the session id comes by name); a pasted report leaves the lead's count.
+check("a worker's report counts in its lead's line, and Paste report runs only report-send.sh with ids", () => {
   const W = (n) => "99999999-0000-0000-0000-00000000000" + n, WS = "99999999-0000-0000-0000-0000000000AA";
   const SIDL = "aaaaaaaa-1111-2222-3333-444444444444", SIDW = "bbbbbbbb-1111-2222-3333-444444444444";
   const crewData = (worker, lead = "lead-1: sonnet · sess " + SIDL, more = []) => ctx.__setData("workspaces", JSON.stringify([{
     id: WS, title: "crew", directory: "/work/crew", color: "#336699", selected: true, unread: 0,
-    description: ["/work/crew", "@home: " + HOME, "@packets: " + P + "=4=lead-1=" + W(2) + "=" + H + "=Report back",
+    description: ["/work/crew", "@home: " + HOME, "@crew: " + W(2) + "=" + W(1) + "=Write the report",
       lead, "wk-2: sonnet · sess " + SIDW + (worker ? " · " + worker : "")].join(" | "),
     tabs: [tab(1, "[lead-1] t", { id: W(1) }), tab(2, "[wk-2] t", { id: W(2).toLowerCase() }), ...more],
     agents: [agent("lead-1", W(1), "idle", "claude"), agent("wk-2", W(2).toLowerCase(), "idle", "claude")], prs: [],
@@ -1731,7 +1730,7 @@ check("a launched worker shows its lead, and Paste report runs only report-send.
   const texts = () => withText(() => true).map((n) => n.props.text);
   const paste = () => withText((t) => t === "Paste report into lead-1");
   crewData("report ready");
-  must(texts().includes("← lead-1") && texts().includes("1 report"), "no lead pill or report count: " + texts().join(" | "));
+  must(texts().includes("Write the report") && texts().includes("report") && texts().includes("1 report"), "no worker line or report count: " + texts().join(" | "));
   must(paste().length === 1, "Paste report items: " + paste().length);
   const before = cmuxCalls().length;
   tap(paste()[0]);
@@ -1743,6 +1742,7 @@ check("a launched worker shows its lead, and Paste report runs only report-send.
   mustContain(textOf(), "wk-2 idle (report)");
   mustContain(textOf(), "ready: Paste report into lead-1 (row menu)");
   crewData("report pasted");
+  tap(tapTarget(withText((t) => t.includes("1 worker"))[0]));  // a worker with nothing to say folds into the line of its lead
   must(texts().includes("pasted") && !texts().includes("1 report"), "a pasted report still counts: " + texts().join(" | "));
   must(paste().length === 0, "a pasted report still offers Paste: " + paste().length);
   crewData("report unsafe-hidden");
@@ -1752,11 +1752,11 @@ check("a launched worker shows its lead, and Paste report runs only report-send.
   must(texts().includes("no lead"), "a report with no lead record: " + texts().join(" | "));
   mustContain(textOf(), "copied: no Claude Code record of lead-1");
   crewData("report ready", "lead-1: sonnet");
-  must(texts().includes("← lead-1") && paste().length === 0, "a lead with no session id got a Paste item");
+  must(texts().includes("Write the report") && paste().length === 0, "a lead with no session id got a Paste item");
   crewData("report ready", undefined, [tab(3, "[lead-1] other", { id: W(3) })]);
-  must(!texts().includes("← lead-1") && paste().length === 0, "a lead name on two tabs still links");
+  must(texts().includes("Write the report") && paste().length === 0, "a lead name on two tabs got a Paste item, or lost its worker");
   crewData("");
-  must(texts().includes("← lead-1") && paste().length === 0, "a worker with no report got a Paste item");
+  must(texts().includes("Write the report") && paste().length === 0, "a worker with no report got a Paste item");
   ctx.__setData("workspaces", JSON.stringify(workspaces));
 });
 
@@ -1787,6 +1787,10 @@ check("an AACC worker that waits for Start is a NEEDS YOU card, and a tap opens 
   tap(shown("By state")[0]);
   must(shown(TITLE).length === 1, "By state shows the card " + shown(TITLE).length + " times");
   tap(shown("Sessions")[0]);
+  // With a known lead, the card names it, and the line under the lead counts this worker.
+  board(good + "=" + T(2));
+  must(shown("click opens the AACC board · for worker-2").length === 1, "the card does not name its lead: " + textOf());
+  must(shown("1 worker").length === 1 && shown("1 needs you").length === 1 && shown("1 needs you")[0].props.color === ORANGE, "the lead does not count the worker that waits for Start");
   // The filters: the card belongs to "needs you" and to no other chip.
   tap(shown("2 need you")[0]);
   must(shown(TITLE).length === 1, "the needs filter hides the card");
@@ -1800,26 +1804,164 @@ check("an AACC worker that waits for Start is a NEEDS YOU card, and a tap opens 
   must(shown(TITLE).length === 1, "a click did not open the old start");
   tap(tapTarget(shown("1 older than a day")[0]));
   // A malformed item is left out: an extra field, a tool or an id of another form, a title with a mark that the watcher removes.
-  for (const bad of [good + "=x", good.replace("codex", "co dex"), good.replace(ID, "../x"), good.replace("Fix", "$(id)"), good.replace(String(EPOCH - 300), "soon")]) {
+  for (const bad of [good + "=x", good + "==x", good.replace("codex", "co dex"), good.replace(ID, "../x"), good.replace("Fix", "$(id)"), good.replace(String(EPOCH - 300), "soon")]) {
     board(bad);
     must(shown("1 need you").length === 1 && shown("start").length === 0, "a malformed item made a card: " + bad);
   }
   ctx.__setData("workspaces", JSON.stringify(workspaces));
 });
 
-// A Codex tab has no "[name]" in its title. Its row still says which session leads it.
-check("a Codex worker with no session name shows its lead, and the lead lists it", () => {
-  const P = "/private/tmp/claude/session-prompts-demo.md", H = "0123456789abcdef";
+// A Codex tab has no "[name]" in its title. Its line has the task, and the details of its lead have its tool.
+check("a Codex worker with no session name stands under its lead by its task, and the lead's details list it", () => {
   const W = (n) => "99999999-0000-0000-0000-00000000000" + n;
   ctx.__setData("workspaces", JSON.stringify([{
     id: "ws-cx", title: "cx", directory: "/work/cx", color: "#336699", selected: true, unread: 0,
-    description: ["/work/cx", "@home: " + HOME, "@packets: " + P + "=1=lead-1=" + W(2) + "=" + H + "=Fix it", "lead-1: sonnet"].join(" | "),
+    description: ["/work/cx", "@home: " + HOME, "@crew: " + W(2) + "=" + W(1) + "=Fix it", "lead-1: sonnet"].join(" | "),
     tabs: [tab(1, "[lead-1] t", { id: W(1) }), tab(2, "codex", { id: W(2) })],
     agents: [agent("lead-1", W(1), "idle", "claude"), agent("cx", W(2), "working", "codex")], prs: [],
   }]));
-  must(withText((t) => t === "← lead-1").length === 1, "no lead pill: " + textOf());
+  must(withText((t) => t === "Fix it").length === 1 && withText((t) => t === "codex").length === 1, "no worker line: " + textOf());
   for (const m of withText((t) => t === "›")) tap(m);
   mustContain(textOf(), "codex working");
+  ctx.__setData("workspaces", JSON.stringify(workspaces));
+});
+
+// A lead and its workers ("@crew: <worker's tab>=<lead's tab>=<task>;..."). The lead has a name with spaces, its workers
+// run in another workspace, one of them in a Codex tab with no name.
+const C = (n) => "77777777-0000-0000-0000-00000000000" + n;
+const LINKS = [C(3) + "=" + C(1) + "=Build the API", C(4) + "=" + C(1) + "=Write the tests"];
+const TEAM = { lead: "idle", codex: "working", tests: "idle", fields: "said done", links: LINKS, marks: [], sess: " · sess aaaaaaaa-1111-2222-3333-444444444444" };
+const team = (over = {}) => {
+  const d = { ...TEAM, ...over };
+  const ws = (id, name, color, parts, tabs, agents) => ({ id, title: name, directory: "/work/" + name, color, selected: id === "ws-lead", unread: 0,
+    description: ["/work/" + name, ...parts].join(" | "), tabs, agents, prs: [] });
+  ctx.__setData("workspaces", JSON.stringify([
+    ws("ws-lead", "office", "#336699", ["@home: " + HOME, "@crew: " + d.links.join(";"), "Site search rework: opus" + d.sess, "solo-2: opus"],
+      [tab(1, "[Site search rework] Reuse it", { id: C(1) }), tab(2, "[solo-2] Alone", { id: C(2) })],
+      [agent("t1", C(1), d.lead, "claude"), agent("t2", C(2), "idle", "claude")]),
+    ws("ws-build", "workshop", "#996633", ["wk-4: sonnet · " + d.fields, ...d.marks],
+      [tab(3, "codex", { id: C(3) }), tab(4, "[wk-4] session", { id: C(4) })],
+      [agent("t3", C(3), d.codex, "codex"), agent("t4", C(4), d.tests, "claude")]),
+  ]));
+};
+const all = () => reachable().map((n) => n.props.text).filter((t) => typeof t === "string" && t);
+const has = (t) => all().filter((x) => x === t).length;
+const shownTeam = () => all().slice(all().indexOf("Search agents") + 1).join(" | ");
+const teamLine = () => withText((t) => /^(?:[▾▸] )?\d+ workers?\b/.test(t))[0];
+check("workers stand under their lead, also from another workspace, and every session has one place", () => {
+  team();
+  must(teamLine()?.props.text === "▾ 2 workers · 1 working · 1 done", "the line of the lead: " + teamLine()?.props.text);
+  for (const t of ["Build the API", "Write the tests", "[Site search rework]", "[solo-2]"]) must(has(t) === 1, t + " shows " + has(t) + " times: " + shownTeam());
+  must(has("[wk-4]") === 0, "a worker shows under its lead and as a row");
+  const at = ["[Site search rework]", teamLine().props.text, "Build the API", "Write the tests", "[solo-2]", "workshop"].map((t) => all().indexOf(t));
+  must(at.every((x, i) => x >= 0 && (!i || x > at[i - 1])), "the order: " + shownTeam());
+  must(has("├") === 1 && has("└") === 1 && has("codex") === 1 && has("claude") >= 1, "no tree marks or tools: " + shownTeam());
+  const word = (t) => withText((x) => x === t)[0]?.props.color;
+  must(word("working") === "#5AA9FF" && word("done") === "#30D158", "the state words have no state colour: " + word("working") + " " + word("done"));
+  must(has("2 · 2 with lead") === 1, "the band does not say where its sessions are: " + shownTeam());
+  must(!all().some((t) => t.startsWith("← ")), "a worker under its lead also has a lead pill");
+  // A click goes to the worker's own tab, in its own workspace.
+  const before = cmuxCalls().length;
+  ctx.__dispatch(tapTarget(withText((t) => t === "Write the tests")[0]).id, "tap", null);
+  const calls = cmuxCalls().slice(before);
+  must(calls.length === 1 && calls[0].method === "surface.focus" && calls[0].params.surface_id === "SF-4" && calls[0].params.workspace_id === "ws-build", "the tap: " + JSON.stringify(calls));
+});
+check("a worker that waits for the owner is a NEEDS YOU card that names its lead, and the lead's line counts it", () => {
+  team({ fields: "next you choose the page" });
+  const text = rowText("wk-4");
+  must(has("[wk-4]") === 1 && text.includes("decide") && text.includes("for Site search rework"), "the card: " + text.join(" | "));
+  must(has("Write the tests") === 0 && teamLine().props.text === "▾ 2 workers · 1 working", "the worker shows twice, or the line is wrong: " + shownTeam());
+  must(has("1 needs you") === 1 && withText((t) => t === "1 needs you")[0].props.color === ORANGE, "the lead does not say in orange that a worker needs the owner");
+  must(has("2 · 2 elsewhere") === 1, "the band: " + shownTeam());
+  // The lead itself waits: its workers go with it into NEEDS YOU, and their band says so.
+  team({ lead: "needs_input" });
+  const at = ["NEEDS YOU", "[Site search rework]", "Build the API", "Write the tests", "2 · 1 above"].map((t) => all().indexOf(t));
+  must(at.every((x, i) => x >= 0 && (!i || x > at[i - 1])) && has("2 · 2 above") === 1, "the workers are not with their lead: " + shownTeam());
+});
+check("workers that are all done fold into the line of their lead; a click opens and closes them", () => {
+  const dots = () => subtree(tapTarget(teamLine())).filter((n) => n.type === "circle").length;
+  must(dots() === 0, "dots on an open line");
+  // The Codex worker ended its turn while the owner looked elsewhere: that is news, so the lines stay open.
+  team({ codex: "idle" });
+  must(has("finished") === 1 && teamLine().props.text === "▾ 2 workers · 1 idle · 1 done", "a finish that the owner did not see is folded: " + shownTeam());
+  team({ links: [LINKS[1]] });
+  must(teamLine().props.text === "▸ 1 worker · 1 done" && has("Write the tests") === 0 && dots() === 1, "a team that is done is not folded: " + shownTeam());
+  for (const fields of ["said blocked", "said not done", "report ready"]) {
+    team({ links: [LINKS[1]], fields });
+    must(has("Write the tests") === 1 && teamLine().props.text.startsWith("▾"), "a worker that is not done, or has a report, is folded: " + fields);
+  }
+  team({ links: [LINKS[1]] });
+  tap(tapTarget(teamLine()));
+  must(teamLine().props.text === "▾ 1 worker · 1 done" && has("Write the tests") === 1 && dots() === 0, "a click does not open the team");
+  tap(tapTarget(teamLine()));
+  must(teamLine().props.text.startsWith("▸") && has("Write the tests") === 0, "a second click does not fold the team");
+});
+check("a report that cannot be pasted any more asks nothing of the owner, and its worker folds", () => {
+  for (const fields of ["report copied", "report unconfirmed"]) {
+    team({ links: [LINKS[1]], fields });
+    must(has("1 report") === 1 && has("report") === 1 && has("Write the tests") === 1, "a report that can still be pasted does not show: " + fields);
+  }
+  // Refused for good and copied, or a lead with no session id (Codex): there is no later click that could clear the count.
+  for (const over of [{ fields: "report unsafe-tag" }, { fields: "report nolead" }, { fields: "report pasted" }, { fields: "report ready", sess: "" }]) {
+    team({ links: [LINKS[1]], ...over });
+    must(has("1 report") === 0 && teamLine().props.text === "▸ 1 worker · 1 idle", "a report with nothing left to do: " + JSON.stringify(over) + " " + teamLine().props.text);
+  }
+  // The result of a try comes before the other marks of the worker.
+  team({ fields: "ctx 91% · report copied" });
+  must(has("copied") === 1, "the worker's line does not say what became of the paste: " + shownTeam());
+});
+check("the line of a lead stays narrow with many workers, and folds nothing while a search or a filter is on", () => {
+  const ws = (tabs, links) => ({ id: "ws-many", title: "many", directory: "/work/many", color: "#336699", selected: true, unread: 0, prs: [],
+    description: ["/work/many", "@home: " + HOME, "@crew: " + links.join(";"), "boss: opus"].join(" | "), tabs, agents: tabs.map((t, i) => agent("m" + i, t.id, "idle", "claude")) });
+  const ids = Array.from({ length: 13 }, (_, i) => "66666666-0000-0000-0000-0000000000" + (10 + i));
+  ctx.__setData("workspaces", JSON.stringify([ws(ids.map((id, i) => tab(20 + i, i ? "[w" + i + "] x" : "[boss] x", { id })), ids.slice(1).map((id, i) => id + "=" + ids[0] + "=Task " + i))]));
+  must(teamLine().props.text === "▸ 12 workers · 12 idle", "the line: " + teamLine().props.text);
+  must(subtree(tapTarget(teamLine())).filter((n) => n.type === "circle").length === 6, "a dot for each of 12 workers makes the row wider than a narrow panel");
+  const field = reachable().find((n) => n.type === "textfield" && n.props.placeholder === "Search agents");
+  ctx.__dispatch(field.id, "edit", JSON.stringify({ text: "many" }));
+  must(teamLine().props.text === "12 workers · 12 idle" && has("Task 3") === 1, "a search does not open the lines, or shows a fold mark that does nothing");
+  tap(tapTarget(teamLine()));
+  ctx.__dispatch(field.id, "edit", JSON.stringify({ text: "" }));
+  must(teamLine().props.text.startsWith("▸"), "a click during a search changed the fold");
+});
+check("a worker whose lead is not in view keeps its own row, with a pill that names the lead", () => {
+  const alone = (why) => must(has("[wk-4]") === 1 && helpText().includes("← Site search rework") && all().some((t) => t.startsWith("← Site")), why + ": " + shownTeam());
+  // The group of the lead is folded: a worker of another workspace must not go with it.
+  team();
+  tap(withText((t) => t === "▾")[0]);
+  must(has("[Site search rework]") === 0, "the group of the lead did not fold");
+  alone("the folded group of the lead hides a worker of another workspace");
+  tap(withText((t) => t === "▸")[0]);
+  // A search finds a worker by its task, the text that its line shows.
+  const field = reachable().find((n) => n.type === "textfield" && n.props.placeholder === "Search agents");
+  ctx.__dispatch(field.id, "edit", JSON.stringify({ text: "write the tests" }));
+  alone("a search for the task of a worker");
+  must(has("[solo-2]") === 0, "the search shows other sessions");
+  ctx.__dispatch(field.id, "edit", JSON.stringify({ text: "" }));
+  // A filter that leaves the lead out, and the view by state (no groups there, so no lines under a lead).
+  tap(withText((t) => t === "1 working")[0]);
+  must(has("[Site search rework]") === 0 && all().filter((t) => t.startsWith("← Site")).length === 1, "the filter: " + shownTeam());
+  tap(withText((t) => t === "1 working")[0]);
+  tap(withText((t) => t === "By state")[0]);
+  must(!teamLine(), "the view by state has the line of a lead");
+  alone("the view by state");
+  tap(withText((t) => t === "Sessions")[0]);
+  // A pin is the owner's own place for a session.
+  team({ marks: ["@pin: wk-4"] });
+  must(has("PINNED") === 1, "no pinned block");
+  alone("a pinned worker");
+});
+check("a chain of leads, a circle or a malformed link never hides a session", () => {
+  const names = ["[Site search rework]", "[solo-2]"];
+  // wk-4 works for the Codex worker, which works for the lead: one level stands under a lead, the next keeps its row.
+  team({ links: [LINKS[0], C(4) + "=" + C(3) + "=Write the tests"] });
+  must(names.every((t) => has(t) === 1) && has("Build the API") === 1 && has("[wk-4]") === 1 && has("← codex") === 1, "a chain: " + shownTeam());
+  team({ links: [C(3) + "=" + C(1) + "=A", C(1) + "=" + C(3) + "=B"] });
+  must(names.every((t) => has(t) === 1) && withText((t) => t === "codex" || t === "Codex").length >= 1 && has("[wk-4]") === 1, "a circle: " + shownTeam());
+  for (const bad of [C(4) + "=" + C(4) + "=Own lead", C(4) + "=x=Task", C(4) + "=" + C(1), C(4) + "=" + C(1) + "=Task=more", C(4) + "=" + C(1) + "=$(id)", C(4) + "=" + C(9) + "=No such tab"]) {
+    team({ links: [bad] });
+    must(has("[wk-4]") === 1 && !teamLine() && !all().some((t) => t.startsWith("← ")), "a malformed link counts: " + bad);
+  }
   ctx.__setData("workspaces", JSON.stringify(workspaces));
 });
 

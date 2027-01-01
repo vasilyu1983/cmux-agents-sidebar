@@ -144,7 +144,7 @@ AGY_WRITES = {}  # Antigravity conversation id -> (the paths that its write_file
 # The same path rule as agent-run.sh, which checks it again before a launch.
 PACKET_PATH = re.compile(r"/private/tmp/claude/session-prompts-[A-Za-z0-9._-]+\.md")
 PACKET_SECONDS = 86400  # a packet changed in the last 24 hours gets cards
-PACKET_LEADS = {}  # packet path -> (the name of the live session that wrote it, the time of that write), for "from <name>"
+PACKET_LEADS = {}  # packet path -> (the name of the live session that wrote it, the time of that write, its session id)
 # A Write or Edit is timed when the model asked for it; the file changes a moment later (or after a permission prompt).
 # A file changed more than this after the call reads "from unknown": the lead may not have written that text.
 LEAD_SLACK_SECONDS = 60
@@ -154,7 +154,8 @@ AACC_DB = os.path.expanduser("~/.local/share/piano/piano.db")
 # An AACC lead waits for its workers with this command, in the lead's own tab. It names the lead's card.
 AACC_WAIT = re.compile(r" -m aacc wait --lead ([0-9a-f]{12}) ")
 AACC_QUEUE = []  # the "@aacc" items: the workers that wait for your Start on the board
-AACC_LEADS = {}  # (packet path, block number, prompt hash) -> the name of the session that leads this AACC worker
+AACC_LEADS = {}  # (packet path, block number, prompt hash) -> (name, session id) of the session that leads this AACC worker
+CREW = []  # the "@crew" items: "<the worker's tab id>=<its lead's tab id>=<the title of its packet block>"
 REPORTS_FILE = os.path.expanduser("~/.cache/cmux-agents/reports")  # report-send.sh: worker tab, status word, reply id, time
 REPORT_WORDS = ("pasted", "copied", "unsafe-hidden", "unsafe-tag", "unsafe-long", "nolead", "unconfirmed")
 # A reply that starts with "Done", "Not done" or "Blocked" (after markup such as "**"): reply_state gives the word. With a
@@ -1918,6 +1919,8 @@ def general_marks():
         found.append(packets)
     if AACC_QUEUE:
         found.append("@aacc: " + ";".join(AACC_QUEUE))
+    if CREW:
+        found.append("@crew: " + ";".join(CREW[:24]))
     if ACCOUNTS and DEFAULT_ACCOUNT:
         found.append("@primary: " + DEFAULT_ACCOUNT[0])
     if TAB_ACCOUNTS:
@@ -1926,20 +1929,20 @@ def general_marks():
 
 
 def packet_leads(names, agy_live):
-    """{packet path: (session name, write time)} for the READY TO LAUNCH cards: the live Claude Code session whose
-    Write, Edit or NotebookEdit calls named the packet (the newest edit wins), else an Antigravity session whose
-    write_file or edit_file call named it (timed by its transcript's mtime: its calls carry no time). A packet written
-    by a script or a shell command has no lead ("from unknown")."""
+    """{packet path: (session name, write time, session id)}, for a packet's "from <name>" and the crew links: the live
+    Claude Code session whose Write, Edit or NotebookEdit calls named the packet (the newest edit wins), else an
+    Antigravity session whose write_file or edit_file call named it (timed by its transcript's mtime: its calls carry no
+    time). A packet written by a script or a shell command has no lead ("from unknown")."""
     leads = {}
     for name, *_rest, sid in names.values():
         for path, at in EDITS.get(sid, {}).items():
             if PACKET_PATH.fullmatch(path) and at > leads.get(path, ("", -1))[1]:
-                leads[path] = (name, at)
+                leads[path] = (name, at, sid)
     for _key, cid, name, *_rest in agy_live:
         wrote, at = AGY_WRITES.get(cid, ((), 0))
         for path in wrote:
-            leads.setdefault(path, (name, at))
-    return {path: lead for path, lead in leads.items() if re.fullmatch(r"[A-Za-z0-9._-]{1,24}", str(lead[0]))}
+            leads.setdefault(path, (name, at, cid))
+    return leads
 
 
 def leads_refresh(names, agy_live):
@@ -1955,9 +1958,9 @@ def plain_title(text, limit=48):
 
 
 def aacc_refresh(waits, sessions):
-    """Reads the board of AACC, read-only. AACC_QUEUE gets one "<card id>=<tool>=<epoch>=<project>=<title>" per worker that
-    waits for your Start (not one that the board starts by itself), at most 12. AACC_LEADS gets the lead of each worker,
-    since AACC writes the packet itself and no session's Write names it. The lead is the session in the tab where the
+    """Reads the board of AACC, read-only. AACC_QUEUE gets one "<card id>=<tool>=<epoch>=<project>=<title>=<its lead's tab
+    id or nothing>" per worker that waits for your Start (not one that the board starts by itself), at most 12. AACC_LEADS
+    gets the lead of each worker, since AACC writes the packet itself and no session's Write names it. The lead is the session in the tab where the
     lead's wait command ran (waits: lead card id -> tab id), else the first one seen in the tab where the board launched
     the lead. The cache keeps its session id, so the lead stays known when the command ends or the session is renamed, and
     a later session in that tab is not the lead. No database, no items. sessions: tab id -> (session id, name), live ones."""
@@ -1968,7 +1971,7 @@ def aacc_refresh(waits, sessions):
     try:
         with contextlib.closing(sqlite3.connect(f"file:{urllib.parse.quote(AACC_DB)}?mode=ro", uri=True, timeout=2)) as con:
             queued = con.execute(
-                "SELECT c.id, c.tool, coalesce(strftime('%s', c.created_at), 0), p.name, c.title"
+                "SELECT c.id, c.tool, coalesce(strftime('%s', c.created_at), 0), p.name, c.title, c.parent_card_id"
                 " FROM cards c JOIN projects p ON p.id = c.project_id"
                 " WHERE c.role = 'worker' AND c.column_state = 'workers' AND c.live_status = 'queued'"
                 # The newest grant of a lead that is still on the board decides: with "start_workers" its workers start without you.
@@ -1982,9 +1985,6 @@ def aacc_refresh(waits, sessions):
     except sqlite3.Error as err:
         print(f"label-tabs: AACC database not read: {err}", file=sys.stderr)
         return
-    for card, tool, at, project, title in queued:
-        if re.fullmatch(r"[0-9a-f]{12}", card) and re.fullmatch(r"[a-z]{1,12}", tool):
-            AACC_QUEUE.append(f"{card}={tool}={at}={plain_title(project, 24)}={plain_title(title)}")
     kept = cache_load().setdefault("aacc", {})
     names = {sid: name for sid, name in sessions.values() if sid}
     kept.update({lead: sessions[tab][0] for lead, tab in waits.items() if tab in sessions})
@@ -1995,9 +1995,45 @@ def aacc_refresh(waits, sessions):
         start = launched.get((lead_path, str(lead_number)))
         if start in sessions:
             kept.setdefault(lead, sessions[start][0])
-        name = names.get(kept.get(lead), "")
-        if re.fullmatch(r"[A-Za-z0-9._-]{1,24}", name):
-            AACC_LEADS[(path, str(number), digest)] = name
+        AACC_LEADS[(path, str(number), digest)] = (names.get(kept.get(lead), ""), kept.get(lead, ""))
+    for card, tool, at, project, title, lead in queued:
+        if re.fullmatch(r"[0-9a-f]{12}", card) and re.fullmatch(r"[a-z]{1,12}", tool):
+            AACC_QUEUE.append(f"{card}={tool}={at}={plain_title(project, 24)}={plain_title(title)}={tab_of(kept.get(lead), sessions)}")
+
+
+def tab_of(sid, sessions):
+    """The tab where the session runs, or "" when it runs in none or in more than one."""
+    tabs = [tab for tab, (one, _name) in sessions.items() if sid and one == sid]
+    return tabs[0] if len(tabs) == 1 else ""
+
+
+def crew_refresh(sessions, tabs):
+    """Fills CREW: which open tab holds a worker of the session in which other tab. A launch line gives the worker's tab and
+    the packet block that started it, and packet_blocks or the AACC board gives the lead's session. The cache keeps them as
+    long as the worker's tab is open, since a launch line counts for a day only. The link stays when the worker ended; another
+    session in its tab is not that worker. sessions: tab id -> (session id, name) of the live ones; tabs: the open tabs."""
+    CREW.clear()
+    now = time.time()
+    kept = cache_load().setdefault("crew", {})
+    for tab in set(kept) - tabs:
+        del kept[tab]
+    blocks = {(path, number): (digest, sid, title) for path, number, _name, sid, _tab, digest, title in packet_blocks(now)}
+    for tab, path, number, at in launch_lines(now):
+        if tab in tabs and (path, number) in blocks and at > kept.get(tab, {"at": 0})["at"]:
+            digest, _sid, title = blocks[(path, number)]
+            kept[tab] = {"at": at, "block": [path, number, digest], "title": title, "lead": "", "who": ""}
+    for tab, one in sorted(kept.items()):
+        path, number, digest = one["block"]
+        found, sid, _title = blocks.get((path, number), ("", "", ""))
+        # The board knows the lead of today. A packet's writer counts once: a later writer did not start this worker.
+        one["lead"] = AACC_LEADS.get((path, number, digest), ("", ""))[1] or one["lead"] or (sid if found == digest else "")
+        who = sessions.get(tab, ("", ""))[0]
+        # A Claude Code tab can read as Codex for a moment after its launch: its Codex helper starts before its session record.
+        if not one["who"] or ("@" in one["who"] and now - one["at"] < 120):
+            one["who"] = who or one["who"]
+        lead = tab_of(one["lead"], sessions)
+        if lead and lead != tab and who in ("", one["who"]):
+            CREW.append(f"{tab}={lead}={one['title']}")
 
 
 def packet_hash(data, number):
@@ -2022,42 +2058,44 @@ def packet_hash(data, number):
     return hashlib.sha256(prompt).hexdigest()[:16]
 
 
-def launches_read(now):
-    """{(packet path, block number): tab id} from the lines that agent-run.sh adds at each packet launch
-    ("<tab id>\t<path>\t<n>\t<epoch>"). The newest launch of a block wins; a launch older than a day is left out."""
+def launch_lines(now):
+    """[(tab id, packet path, block number, epoch)], oldest first, from the lines that agent-run.sh adds at each packet
+    launch ("<tab id>\t<path>\t<n>\t<epoch>"). A launch older than a day is left out."""
     try:
         with open(LAUNCHES_FILE, "rb") as fh:
             fh.seek(max(0, os.fstat(fh.fileno()).st_size - 65536))
             lines = fh.read().decode("utf-8", "replace").splitlines()
     except FileNotFoundError:
-        return {}
+        return []
     except OSError as err:
         print(f"label-tabs: launches not read: {err}", file=sys.stderr)
-        return {}
-    found = {}
+        return []
+    found = []
     for line in lines:
         parts = line.split("\t")
         if (len(parts) == 4 and re.fullmatch(r"[0-9A-Fa-f-]{36}", parts[0]) and PACKET_PATH.fullmatch(parts[1])
                 and re.fullmatch(r"\d{1,3}", parts[2]) and re.fullmatch(r"\d{1,12}", parts[3]) and now - int(parts[3]) < PACKET_SECONDS):
-            found[(parts[1], parts[2])] = parts[0].upper()
+            found.append((parts[0].upper(), parts[1], parts[2], int(parts[3])))
     return found
 
 
-def packets_part(now=None):
-    """"@packets: <path>=<n>=<lead>=<tab>=<hash>=<title>;..." for the READY TO LAUNCH block of the panel: one item per
+def launches_read(now):
+    """{(packet path, block number): tab id}: the newest launch of a block wins."""
+    return {(path, number): tab for tab, path, number, _at in launch_lines(now)}
+
+
+def packet_blocks(now):
+    """[(path, number, lead's name, lead's session id, tab of its launch, prompt hash, cleaned title)], one per
     "## Session <n>: <title>" block of each packet changed in the last 24 hours, a regular file of yours (not a link).
-    Only the path, the number, the lead's name, the tab of its launch, the prompt's hash (packet_hash) and a cleaned
-    title leave the file; never the prompt text. The lead's name only when the file did not change after its write, or
-    when AACC has the lead on its board for this same text (AACC_LEADS). Started packets come first, since a worker's row
-    finds its lead here, then the 6 newest others; at most 24 items, so the description stays short."""
-    now = now or time.time()
+    The lead only when the file did not change after its write, or when AACC has the lead on its board for this same text
+    (AACC_LEADS). Started packets come first, since crew_refresh finds a worker's lead here, then the 6 newest others."""
     # /tmp is shared: a packet counts only in a folder of yours that no one else can write.
     try:
         folder = os.lstat("/private/tmp/claude")
     except OSError:
-        return ""
+        return []
     if not stat.S_ISDIR(folder.st_mode) or folder.st_uid != os.getuid() or folder.st_mode & 0o022:
-        return ""
+        return []
     launched = launches_read(now)
     started = {path for path, _number in launched}
     newest = sorted(glob.glob("/private/tmp/claude/session-prompts-*.md"), key=lambda p: -os.path.getmtime(p) if os.path.exists(p) else 0)
@@ -2077,9 +2115,18 @@ def packets_part(now=None):
         for match in re.finditer(r"^## Session (\d{1,3}):(.*)$", text, re.M):
             number = match.group(1)  # as written: agent-run.sh looks for "## Session <n>:" with these digits
             digest = packet_hash(data, number)
-            name, at = PACKET_LEADS.get(path, ("", 0))
-            lead = name if info.st_mtime <= at + LEAD_SLACK_SECONDS else AACC_LEADS.get((path, number, digest), "")
-            found.append(f"{path}={number}={lead}={launched.get((path, number), '')}={digest}={plain_title(match.group(2))}")
+            name, at, sid = PACKET_LEADS.get(path, ("", 0, ""))
+            lead = (name, sid) if info.st_mtime <= at + LEAD_SLACK_SECONDS else AACC_LEADS.get((path, number, digest), ("", ""))
+            found.append((path, number, *lead, launched.get((path, number), ""), digest, plain_title(match.group(2))))
+    return found
+
+
+def packets_part(now=None):
+    """"@packets: <path>=<n>=<lead>=<tab>=<hash>=<title>;..." for the READY TO LAUNCH block of the panel: at most 24 items
+    of packet_blocks, so the description stays short. Only the path, the number, the lead's name (when it is a plain one),
+    the tab of its launch, the prompt's hash (packet_hash) and a cleaned title leave the file; never the prompt text."""
+    found = [f"{path}={number}={name if re.fullmatch(r'[A-Za-z0-9._-]{1,24}', name) else ''}={tab}={digest}={title}"
+             for path, number, name, _sid, tab, digest, title in packet_blocks(now or time.time())]
     return "@packets: " + ";".join(found[:24]) if found else ""
 
 
@@ -3084,7 +3131,7 @@ def set_models(tree, models, strip):
         # gets fresh general parts, and keeps its other "@" parts.
         target = next((ref for ref, old in found.items() if " | @home: " in old), next(iter(found)))
         kept = [part for part in found[target].split(" | ")[1:]
-                if part.startswith("@") and not part.startswith(("@view: ", "@pin: ", "@hold: ", "@beat: ", "@home: ", "@week: ", "@limits: ", "@tools: ", "@profiles: ", "@primary: ", "@accts: ", "@cfg: ", "@packets: ", "@aacc: ", "@proj: ", "@repo: "))]
+                if part.startswith("@") and not part.startswith(("@view: ", "@pin: ", "@hold: ", "@beat: ", "@home: ", "@week: ", "@limits: ", "@tools: ", "@profiles: ", "@primary: ", "@accts: ", "@cfg: ", "@packets: ", "@aacc: ", "@crew: ", "@proj: ", "@repo: "))]
         strip = {target: kept + general_marks()}
     for workspace, old in found.items():
         parts = old.split(" | ")
@@ -3316,7 +3363,11 @@ def main():
         if by_id[key][2]:
             models.setdefault(by_id[key][2], []).append(ended_part(key, sid, title, folder, home, last, brief))
     leads_refresh(names, agy_live)
-    aacc_refresh(aacc_waits, {key: (sid, name) for key, sid, name, *_rest in past})
+    # A tool with no session id (Codex) counts as one session per tab. An Antigravity tab gets its session id later.
+    sessions = {key: (f"{tool}@{key}", "") for key, tool in screen_keys.items() if tool != "agy"}
+    sessions.update({key: (sid, name) for key, sid, name, *_rest in past})
+    aacc_refresh(aacc_waits, sessions)
+    crew_refresh(sessions, set(by_id))
     cache_save()
     models = {space: [part if isinstance(part, str) else part[0] + " · ".join(part[1]) for part in parts]
               for space, parts in models.items()}

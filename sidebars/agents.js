@@ -85,6 +85,9 @@ const [openInfo, setOpenInfo] = signal({});
 const [openIdle, setOpenIdle] = signal(false);
 // The same for the sessions that have waited for more than a day: one line at the end of NEEDS YOU. Not saved.
 const [openOld, setOpenOld] = signal(false);
+// The lines of a lead's workers, by the lead's tab id: true is open, false is folded, none is the panel's own choice
+// (expandTeam). Not saved.
+const [openCrew, setOpenCrew] = signal({});
 // The account filter: "" = every account. Not saved; it lasts until the panel reloads.
 const [acctFilter, setAcctFilter] = signal("");
 // One fixed colour per account name. The status line script uses the same list and the same sum, so a session
@@ -483,10 +486,13 @@ function pillsOf(a, sess, w) {
     : sess.silent ? ["silent " + sess.silent, "#FFD60A", NEUTRAL] : null;
   if (health) add("health", ...health);
   add("ctx", sess.ctx >= 80 ? sess.ctx + "%" : "", RED_TEXT);
+  // A worker that does not stand under its lead (a card, a filter, the view by state) names the lead here.
+  plain("lead", sess.lead ? "← " + sess.lead : "");
   // The state word of the last reply, so "is it done?" needs no question. Only after the turn ended.
   if (sess.look === "idle") add("said", sess.said, sess.said === "done" ? "#30D158" : "#FFD60A", NEUTRAL, "the last reply starts with this word");
-  // A lead with reports of its workers that are not pasted yet; a worker's report that was pasted, copied or not.
-  add("reports", sess.reports ? sess.reports + (sess.reports > 1 ? " reports" : " report") : "", ORANGE);
+  // A lead with reports of its workers that are not pasted yet (the line under the lead says it, but the view by state
+  // has no such line); a worker's report that was pasted, copied or not.
+  if (byState()) add("reports", sess.reports ? sess.reports + (sess.reports > 1 ? " reports" : " report") : "", ORANGE);
   plain("report", sess.lead && sess.report !== "ready" ? (sess.report === "nolead" ? "no lead" : String(sess.report ?? "").startsWith("unsafe") ? "unsafe" : sess.report ?? "") : "");
   plain("ahead", sess.ahead > 0 ? "↑" + sess.ahead : "");
   plain("dup", sess.dup ? "dup" : "");
@@ -497,7 +503,6 @@ function pillsOf(a, sess, w) {
   // An ended tab: "safe" when closing it loses no work (label-tabs.py close_safe), "lane gone" when its lane was deleted.
   add("gone", sess.ended && sess.gone ? "lane gone" : "", ORANGE);
   add("safe", sess.ended && sess.safe ? "safe" : "", "#30D158", NEUTRAL);
-  plain("lead", sess.lead ? "← " + sess.lead : "");
   // The account has a pill, in its colour. The tool has none: the end of the second line names the model or the tool.
   // A PR without an alert and the lane folder are not exceptions: they are in the detail lines only.
   add("tool", sess.acct, acctColor(sess.acct));
@@ -577,54 +582,54 @@ const packets = computed(() => {
   return Object.values(found);
 });
 // Workers that AACC (a board that starts workers) has in its queue until the owner clicks Start there:
-// "@aacc: <card id>=<tool>=<epoch>=<project>=<title>;..." from label-tabs.py. Each is a NEEDS YOU card (startRow).
+// "@aacc: <card id>=<tool>=<epoch>=<project>=<title>=<its lead's tab or nothing>;..." from label-tabs.py. Each is a
+// NEEDS YOU card (startRow), and the line under its lead counts it.
 const aaccStarts = computed(() => {
   const found = {};
   for (const w of data.workspaces() ?? []) {
     const part = descOf(w).split(" | ").find((p) => p.startsWith("@aacc: "));
     for (const item of part ? part.slice(7).split(";").slice(0, 12) : []) {
-      const [id, tool, at, project, title, ...more] = item.split("=");
-      if (more.length || !/^[0-9a-f]{12}$/.test(id ?? "") || !/^[a-z]{1,12}$/.test(tool ?? "") || !/^\d{1,12}$/.test(at ?? "")
+      const [id, tool, at, project, title, lead = "", ...more] = item.split("=");
+      if (more.length || !/^(?:[0-9A-F-]{36})?$/.test(lead) || !/^[0-9a-f]{12}$/.test(id ?? "") || !/^[a-z]{1,12}$/.test(tool ?? "") || !/^\d{1,12}$/.test(at ?? "")
         || !/^[A-Za-z0-9 .,:()\/'-]{0,24}$/.test(project ?? "") || !/^[A-Za-z0-9 .,:()\/'-]{0,48}$/.test(title ?? "")) continue;
       // owed and wsColor: the orange "your turn" dot and a grey rail in the gutter, as the other rows have.
-      found[id] = { key: "s:" + id, kind: "start", tool, askedAt: Number(at), project, title, owed: true, wsColor: "#A0A0A5" };
+      found[id] = { key: "s:" + id, kind: "start", tool, askedAt: Number(at), project, title, lead, owed: true, wsColor: "#A0A0A5" };
     }
   }
   return Object.values(found);
 });
-// Workers and their leads, from the launch records of READY TO LAUNCH: the tab that a packet block launched in, and
-// the lead that wrote the packet. A lead counts only when exactly one tab carries its name. leadOf: worker tab id ->
-// lead name. leads: lead name -> { tabId, wsId, sid, workers: [{ name, status, report }] }.
+// Workers and their leads: "@crew: <the worker's tab>=<the lead's tab>=<task>;..." from label-tabs.py. The link goes by tab, so
+// a lead can have any name, and a Codex tab, which has none, can lead or work too. leadOf: worker tab id -> { tab: the
+// lead's tab id, task }. leads: lead tab id -> { name, tabId, wsId, sid, queued: its workers that wait for a Start on the
+// AACC board, workers: [{ tabId, name, look, word, due }] }. Tab ids are keys in capitals.
+const CREW_LINK = /^([0-9A-F-]{36})=([0-9A-F-]{36})=([A-Za-z0-9 .,:()\/'-]{0,48})$/;
 const crew = computed(() => {
-  const byTab = {};
-  for (const p of packets()) if (p.tab && p.lead) byTab[String(p.tab).toUpperCase()] = p.lead;
-  const leads = {}, leadOf = {}, seen = {};
+  const leads = {}, leadOf = {}, tabs = {}, seen = {};
   const all = data.workspaces() ?? [];
-  for (const w of all) for (const t of w.tabs ?? []) {
-    const name = sessionName(t.title);
-    if (name) seen[name] = (seen[name] ?? 0) + 1;
-  }
   for (const w of all) {
-    const models = sessionsOf(w);
+    const models = sessionsOf(w), live = onePerTab(w);
     for (const t of w.tabs ?? []) {
-      const name = sessionName(t.title);
-      if (name && seen[name] === 1 && Object.values(byTab).includes(name)) {
-        leads[name] = { ...(leads[name] ?? { workers: [] }), tabId: String(t.id ?? ""), wsId: w.id, sid: models[name]?.sid ?? "" };
-      }
+      const a = live.find((x) => x.tab === t)?.a, sess = sessFields(models, t), title = sessionName(t.title);
+      if (title) seen[title] = (seen[title] ?? 0) + 1;
+      // Only Claude Code and Antigravity tabs carry a session name; another one goes by the name of its tool.
+      tabs[String(t.id ?? "").toUpperCase()] = { tabId: String(t.id ?? ""), wsId: w.id, title, name: title || String(a?.kind ?? "") || "session", a, sess };
     }
   }
+  // The session id of a lead comes by its name, so a name on two tabs gives none, and then no report can be pasted.
+  const leadAt = (id) => leads[id] ??= { name: tabs[id].name, tabId: tabs[id].tabId, wsId: tabs[id].wsId,
+    sid: seen[tabs[id].title] > 1 ? "" : tabs[id].sess.sid ?? "", queued: 0, workers: [] };
   for (const w of all) {
-    const models = sessionsOf(w);
-    for (const t of w.tabs ?? []) {
-      const lead = byTab[String(t.id ?? "").toUpperCase()];
-      const a = agentsOf(w).find((x) => x.panelId === t.id && x.status !== "ended");
-      // Only Claude Code and Antigravity tabs carry a session name; another worker goes by the name of its tool.
-      const name = sessionName(t.title) || String(a?.kind ?? "");
-      if (!lead || !leads[lead] || !name || name === lead) continue;
-      leadOf[String(t.id).toUpperCase()] = lead;
-      leads[lead].workers.push({ name, status: a ? a.status : "ended", report: models[name]?.report ?? "" });
+    const part = descOf(w).split(" | ").find((p) => p.startsWith("@crew: "));
+    for (const item of part ? part.slice(7).split(";").slice(0, 24) : []) {
+      const [, worker, lead, task] = CREW_LINK.exec(item) ?? [];
+      if (!tabs[worker] || !tabs[lead] || worker === lead || leadOf[worker]) continue;
+      const { a, sess, name } = tabs[worker], look = a ? lookOf(a, sess) : "ended";
+      leadOf[worker] = { tab: lead, task };
+      leadAt(lead).workers.push({ tabId: worker, name, look, due: reportDue(sess.report, leadAt(lead).sid),
+        word: look === "needs_input" || (a && owes(a, sess)) ? "needs" : look === "idle" ? sess.said ?? "idle" : look });
     }
   }
+  for (const s of aaccStarts()) if (tabs[s.lead]) leadAt(s.lead).queued += 1;
   return { leads, leadOf };
 });
 // The details line of a worker's report, by the word from the watcher.
@@ -638,11 +643,14 @@ const REPORT_LINE = {
   nolead: (lead) => "copied: no Claude Code record of " + lead + "; paste it by hand",
   unconfirmed: () => "unconfirmed: the paste failed; the report was copied when it could be",
 };
+// A report waits for the owner while a paste into its lead can still work: not after a paste, not when the script refused the
+// text for good (unsafe, no record of the lead) and copied it, and not when the lead has no session id to paste into.
+const reportDue = (report, leadSid) => Boolean(leadSid && /^(?:ready|copied|unconfirmed)$/.test(report ?? ""));
 // The ids that report-send.sh gets for a worker's report, or null: the worker's tab and session, the lead's tab,
 // workspace and session. Only ids of these forms reach the shell.
 const ID = /^[0-9A-Fa-f-]{36}$/, SID = /^[0-9a-f-]{36}$/;
 function reportTarget(sess, tab) {
-  const lead = crew().leads[sess.lead];
+  const lead = crew().leads[sess.leadTab];
   // After "pasted" the report is in the lead's prompt: a second paste would be refused and read as a failure.
   if (!sess.report || sess.report === "pasted" || !lead) return null;
   const t = { lead: sess.lead, workerTab: String(tab?.id ?? ""), workerSid: sess.sid ?? "", leadTab: lead.tabId, leadWs: lead.wsId, leadSid: lead.sid };
@@ -682,10 +690,39 @@ const view = computed(() => {
   const foldOld = !openOld() && filter() !== "needs" && !query().trim();
   const onTop = (r) => waits(r) && !(foldOld && oldWait(r));
   // A card of NEEDS YOU, in the top block and in the view by state. It stands outside its group, so its first pill is
-  // the workspace. A key of its own keeps its template (agentRow) fixed.
-  const asCard = (r) => ({ ...r, key: "n:" + r.key, needsCard: true,
-    pills: cappedPills([{ id: "ws", text: r.wsName, color: ink(r.wsColor), bg: NEUTRAL }, ...r.rawPills.filter((p) => p.id !== "ws")]) });
-  // A row, then its detail lines and its subagent rows when the owner opened them.
+  // the workspace. A key of its own keeps its template (agentRow) fixed. A worker's card names its lead in words.
+  const asCard = (r) => ({ ...r, key: "n:" + r.key, needsCard: true, forLead: r.lead ? "for " + r.lead : "",
+    pills: cappedPills([{ id: "ws", text: r.wsName, color: ink(r.wsColor), bg: NEUTRAL }, ...r.rawPills.filter((p) => p.id !== "ws" && p.id !== "lead")]) });
+  const teams = {};  // lead's tab id -> the rows that stand under the lead, filled below
+  // Under a lead: one line that counts its workers, then a line for each worker that stands here. A worker that stands
+  // elsewhere (NEEDS YOU, PINNED) or waits for a Start is in the count only. The lines are open while there is something
+  // to follow (a worker that works, is not done or is blocked, an end that the owner did not see, a report to paste) and
+  // fold by themselves after that; a click on the line decides otherwise. The fold and the count are those of Orca's
+  // nested sessions.
+  const expandTeam = (r, into) => {
+    const team = crew().leads[r.tabId];
+    if (!team || byState()) return;
+    const lines = team.workers.map((x) => (teams[r.tabId] ?? []).find((y) => y.tabId === x.tabId)).filter(Boolean);
+    const shown = team.workers.filter((x) => x.word !== "ended" || lines.some((y) => y.tabId === x.tabId));
+    const total = shown.length + team.queued;
+    if (!total) return;
+    const count = (word) => shown.filter((x) => x.word === word).length;
+    const wait = count("needs") + team.queued, due = shown.filter((x) => x.due).length;
+    const busy = lines.some((x) => x.look === "working" || x.done || x.focused || /^(?:not done|blocked)$/.test(x.said) || x.due);
+    // A search or a filter shows each match, so then the line has nothing to fold and no mark.
+    const forced = Boolean(query().trim() || filter() || acctFilter()), open = forced || (openCrew()[r.tabId] ?? busy), folds = lines.length > 0 && !forced;
+    into.push({
+      key: "g:" + r.key, kind: "crew", tabId: r.tabId, wsId: r.wsId, surfaceId: r.surfaceId, wsColor: r.wsColor, folds, open, auto: busy,
+      text: (folds ? (open ? "▾ " : "▸ ") : "") + [many(total, "worker", "workers"),
+        ...["working", "blocked", "not done", "idle", "done", "ended"].filter(count).map((word) => count(word) + " " + word)].join(" · "),
+      alert: [wait ? many(wait, "needs you", "need you") : "", due ? many(due, "report", "reports") : ""].filter(Boolean).join(" · "),
+      dots: open ? [] : lines.slice(0, 6).map(dotColor),  // more of them would make the row wider than a narrow panel
+    });
+    if (open) lines.forEach((x, i) => expand({ ...x, key: "w:" + (r.needsCard ? "n:" : "") + x.key, kind: "worker", wsColor: r.wsColor, last: i === lines.length - 1,
+      // One pill. The result of a paste that did not work comes first: the owner has just asked for it.
+      pills: cappedPills([x.rawPills.find((p) => p.id === "report" && p.text !== "pasted") ?? x.rawPills.find((p) => /^(?:wrong|pr|health|ctx|report)$/.test(p.id))].filter(Boolean)) }, into));
+  };
+  // A row, then its detail lines and its subagent rows when the owner opened them, then its workers.
   const expand = (r, into) => {
     into.push(r);
     if (openInfo()[r.rowId]) {
@@ -700,15 +737,18 @@ const view = computed(() => {
           mono: /^(lane|branch|folder|pr|ports|resume|brief|last folder)$/.test(l[0]) })))(r.info.filter((l) => l[2] !== "warn"), r.info.some((l) => l[2] === "warn")),
       });
     }
-    if (!openKids()[r.rowId]) return;
-    // Records from disk carry a name and a state, no times and no id: the position is the key.
-    const children = r.subs
-      ? hiveSubs(r.subs).map((c, k) => ({ id: "s" + k, label: c.n, running: c.r, noTime: true }))
-      : [...(r.agent.children ?? [])];
-    children.sort((x, y) => (x.running === y.running ? (x.startedEpoch ?? 0) - (y.startedEpoch ?? 0) : x.running ? -1 : 1));
-    for (const c of children) {
-      into.push({ key: "c:" + r.key + ":" + c.id, kind: "child", wsId: r.wsId, surfaceId: r.surfaceId, wsColor: r.wsColor, agent: r.agent, child: c });
+    if (openKids()[r.rowId]) {
+      // Records from disk carry a name and a state, no times and no id: the position is the key.
+      const children = r.subs
+        ? hiveSubs(r.subs).map((c, k) => ({ id: "s" + k, label: c.n, running: c.r, noTime: true }))
+        : [...(r.agent.children ?? [])];
+      children.sort((x, y) => (x.running === y.running ? (x.startedEpoch ?? 0) - (y.startedEpoch ?? 0) : x.running ? -1 : 1));
+      for (const c of children) {
+        into.push({ key: "c:" + r.key + ":" + c.id, kind: "child", wsId: r.wsId, surfaceId: r.surfaceId, wsColor: r.wsColor, agent: r.agent, child: c });
+      }
     }
+    // One row per tab: a worker's line must not stand in the list twice.
+    if (r.kind === "agent" && rowAt[r.tabId]?.rowId === r.rowId) expandTeam(r, into);
   };
   // Rows per chip, counted before the chip filter: the number on each chip.
   const chips = Object.fromEntries(FILTERS.map((f) => [f[0], 0]));
@@ -721,6 +761,7 @@ const view = computed(() => {
     shownName[w.id] = seenNames[n] > 1 ? n + " " + seenNames[n] : n;
   }
   const idle = [];  // the bands of workspaces with no session
+  const groups = [];
   for (const w of scoped) {
     const rows = [];
     const leftovers = [];  // ended tabs with nothing to lose, which the list leaves out
@@ -742,7 +783,7 @@ const view = computed(() => {
       const ms = sessFields(models, tab);
       if (!matches(tabTitle) && !matches(a.title) && !matches(a.name) && !matches(a.kind)
           && !matches(w.title) && !matches(a.directory) && !matches(ms.acct) && !matches(accountMarks().tabs[String(tab?.id ?? "").toUpperCase()])
-          && !matches(ms.prompt) && !matches(ms.title)) continue;
+          && !matches(ms.prompt) && !matches(ms.title) && !matches(crew().leadOf[String(tab?.id ?? "").toUpperCase()]?.task)) continue;
       // Fields come by session name; the screen state of a tool without a session name comes by tab id.
       // An ended run in a tab that hosts a live session is an earlier run of that tab. The data of the tab (marks,
       // model, cost, request, focus) belongs to the live session, so the earlier run shows none of it.
@@ -755,10 +796,13 @@ const view = computed(() => {
       const sess = earlier ? {} : { ...(models[sessionName(tabTitle)] ?? {}), ...(models[String(tab?.id ?? "").toUpperCase()] ?? {}) };
       if (!sess.acct) sess.acct = accountMarks().tabs[String(tab?.id ?? "").toUpperCase()] ?? "";
       sess.look = lookOf(a, sess);
-      // A worker of a packet launch: its lead ("← lead-1"). A lead: its workers' reports not pasted yet ("1 report").
-      sess.lead = earlier ? "" : crew().leadOf[String(tab?.id ?? "").toUpperCase()] ?? "";
-      const crewOf = earlier ? null : crew().leads[sessionName(tabTitle)];
-      sess.reports = crewOf ? crewOf.workers.filter((x) => x.report && x.report !== "pasted").length : 0;
+      // A worker: its lead, by tab and name. A lead: its workers' reports not pasted yet ("1 report").
+      const tabId = earlier ? "" : String(tab?.id ?? "").toUpperCase();
+      const link = crew().leadOf[tabId];
+      sess.leadTab = link?.tab ?? "";
+      sess.lead = crew().leads[sess.leadTab]?.name ?? "";
+      const crewOf = crew().leads[tabId];
+      sess.reports = crewOf ? crewOf.workers.filter((x) => x.due).length : 0;
       const reportTo = reportTarget(sess, tab);
       // "Finished, not seen": the turn ended and the tab has output that the owner has not looked at, or the panel saw
       // the turn end while another tab had the focus (unseenTabs).
@@ -840,8 +884,13 @@ const view = computed(() => {
         folder: String(a.directory ?? ""),
         resume: resumeOf(sess),
         sid: sess.sid ?? "",
-        report: sess.report ?? "",
+        due: reportDue(sess.report, crew().leads[sess.leadTab]?.sid),
         reportTo,
+        tabId,
+        leadTab: sess.leadTab,
+        lead: sess.lead,
+        task: link?.task ?? "",
+        said: sess.said ?? "",
         safe: Boolean(sess.ended && sess.safe),
         // A message box in the details: only for a live session of a tool that takes typed text (sendCommand).
         canSend: Boolean(commandsOf(a).send) && !sess.ended && a.status !== "ended",
@@ -900,8 +949,8 @@ const view = computed(() => {
           ["profile", sess.profile ?? "", "run"],
           ["rule", sess.wrong ? "the folder rule names " + sess.wrong + "; start the session again on that account" : "", "warn"],
           ["lead", sess.lead, "work"],
-          ["workers", (crewOf?.workers ?? []).map((x) => x.name + " " + (STATUS[x.status]?.label ?? x.status).toLowerCase()
-            + (x.report === "ready" ? " (report)" : "")).join(", "), "work"],
+          ["workers", (crewOf?.workers ?? []).map((x) => x.name + " " + (STATUS[x.look]?.label ?? x.look).toLowerCase()
+            + (x.due ? " (report)" : "")).join(", "), "work"],
           ["lane", sess.lane ?? (/\/lane-([^/]+)/.exec(String(a.directory ?? "")) ?? [])[1] ?? "", "work"],
           ["pr", sess.pr ?? "", "work"],
           ["branch", tab?.branch ? tab.branch + (tab.dirty ? " (changed files)" : "") : "", "work"],
@@ -950,6 +999,25 @@ const view = computed(() => {
       const shown = (r.state ? r.state.length + 8 : 0) + String(r.line2).length;
       r.info = r.info.filter((l) => !(l[0] === "next" && l[1] === r.line2 && shown <= 28));
     }
+    // Each session has one place: NEEDS YOU while it waits for the owner, else PINNED, else under its lead, else its group.
+    for (const r of rows) {
+      r.pinned = isPinned(w, r);
+      r.place = onTop(r) || r.pinned ? "above" : "";
+    }
+    groups.push({ w, rows, leftovers });
+  }
+  // A worker stands under its lead, also when it runs in another workspace, and goes with it into NEEDS YOU or PINNED. One
+  // level only: a lead that has a lead in view gets no lines, so two sessions that lead each other both stay in view. A
+  // folded group does not take a worker of another workspace with it.
+  const rowAt = Object.fromEntries(groups.flatMap((g) => g.rows).filter((r) => r.tabId).map((r) => [r.tabId, r]));
+  for (const r of byState() ? [] : Object.values(rowAt)) {
+    const lead = rowAt[r.leadTab];
+    if (r.place || !lead || rowAt[lead.leadTab]) continue;
+    if (!lead.place && lead.wsId !== r.wsId && collapsed()[lead.wsId] && !query().trim()) continue;
+    r.place = lead.place || (lead.wsId === r.wsId ? "inside" : "lead");
+    (teams[r.leadTab] ??= []).push(r);
+  }
+  for (const { w, rows, leftovers } of groups) {
     const groupAcct = rows.length && rows.every((r) => r.acct && r.acct === rows[0].acct) ? rows[0].acct : "";
     const groupModel = usualModel(rows);
     const inGroup = (r) => ({
@@ -964,16 +1032,15 @@ const view = computed(() => {
     // "Close safe": ended tabs whose work is pushed or whose lane is gone (the "safe" pill).
     const safeTabs = [...rows.filter((r) => r.safe && !r.focused && r.surfaceId && !isPinned(w, r))
       .map((r) => ({ name: r.sessName || r.tabTitle, surfaceId: r.surfaceId })), ...leftovers];
-    for (const r of rows) r.pinned = isPinned(w, r);
-    // Each session has one place: NEEDS YOU while it waits for the owner, else PINNED, else its group.
-    const inside = rows.filter((r) => !onTop(r) && !r.pinned);
+    const inside = rows.filter((r) => !r.place);
+    const above = rows.filter((r) => r.place === "above").length, led = rows.filter((r) => r.place === "lead").length;
     for (const r of rows) {
       if (waits(r)) waiting.push(asCard(r));
       if (r.pinned && !onTop(r)) pinned.push({ ...r, key: "p:" + r.key });
       flat.push({ ...r, age: epoch - (r.agent.lastActivityAt ?? epoch) });
     }
     // A filter or a search whose rows all stand above leaves no empty band.
-    if (rows.length && !inside.length && (query().trim() || filter() || acctFilter())) continue;
+    if (rows.length && above + led === rows.length && (query().trim() || filter() || acctFilter())) continue;
     out.push({
       // An empty workspace is a thin line, not a band: the key carries the form, as for the rows.
       // The start menu is built with the row, so the key also carries its items.
@@ -987,8 +1054,9 @@ const view = computed(() => {
       // The description starts with the project folder; w.directory follows the focused tab (it read "app" for one project).
       wsTitle: shownName[w.id],
       wsColor: w.color || "#A0A0A5",
+      // "4 · 1 above": one of them stands in NEEDS YOU or PINNED. "4 · 1 with lead": one stands under its lead, in another group.
       count: rows.length,
-      above: rows.length - inside.length,
+      away: above && led ? " · " + (above + led) + " elsewhere" : above ? " · " + above + " above" : led ? " · " + led + " with lead" : "",
       acct: groupAcct,
       model: groupModel,
       cost: costOf(w),
@@ -1004,7 +1072,8 @@ const view = computed(() => {
   }
   // The AACC workers that wait for a Start belong to no workspace and no account: only a chip, an account or a search
   // hides them.
-  const starts = acctFilter() ? [] : aaccStarts().filter((s) => matches(s.title) || matches(s.project) || matches(s.tool));
+  const starts = acctFilter() ? [] : aaccStarts().filter((s) => matches(s.title) || matches(s.project) || matches(s.tool))
+    .map((s) => ({ ...s, forLead: crew().leads[s.lead] ? "for " + crew().leads[s.lead].name : "" }));
   chips.needs += starts.length;
   if (!filter() || filter() === "needs") waiting.push(...starts);
   // "Needs you": every waiting session of every workspace (an ask or a step for the owner), longest wait first, above
@@ -1658,7 +1727,7 @@ const seen = (color, floor = 120) => {
 const ink = (color) => seen(color, 170);
 const tint = (color, alpha) => (/^#[0-9A-Fa-f]{6}$/.test(color ?? "") ? seen(color) + alpha : "#FFFFFF0A");
 // The rows of a workspace sit 12 pt inside its band. The top block and the view by state have no band above them.
-const inset = (entry) => () => (byState() || /^(?:[dc]:)?n:/.test(String(entry().key ?? "")) ? 0 : 12);
+const inset = (entry) => () => (byState() || /^(?:[dcgw]:)*n:/.test(String(entry().key ?? "")) ? 0 : 12);
 // Right-click on a workspace band or line: "New tab here".
 // Opens a tab that asks for a name and then runs agents-account-add.sh of this kit, which checks the name itself.
 // The command is fixed text but for the tool, one of LAUNCH.
@@ -1807,9 +1876,9 @@ function bandRow(entry) {
             Circle({ size: 6 }).fill(DONE_DOT),
             Text(() => String(entry().unread)).font(10).monospaced().color(PURPLE_TEXT),
           ])),
-        // The session count comes first, so "4 team Opus" does not read as a model "Opus 4". "4 · 1 above": one of them
-        // stands in NEEDS YOU or PINNED.
-        Text(() => entry().count + (entry().above ? " · " + entry().above + " above" : "")).font(10).monospaced().lineLimit(1).fixedSize().color(META),
+        // The session count comes first, so "4 team Opus" does not read as a model "Opus 4".
+        // It ranks above the gap and has no fixed size, so in a narrow panel its end is cut and not the panel.
+        Text(() => entry().count + entry().away).font(10).monospaced().lineLimit(1).truncation("tail").layoutPriority(1).color(META),
         // What all rows share: the account in its colour, and the model that most of them use.
         Text(() => entry().acct ?? "").font(10).monospaced().weight("medium").lineLimit(1).fixedSize().color(() => acctColor(entry().acct)),
         Text(() => entry().model ?? "").font(10).monospaced().weight("medium").lineLimit(1).fixedSize().color(MODEL_INK),
@@ -2223,10 +2292,10 @@ function packetRow(entry) {
     .contextMenu([Menu(first.launched ? "Launch Again" : "Launch", menu)]);
 }
 
-// A worker that AACC queued: its title, its tool and how long it waits, then "start", what a click does and its project. The
-// panel starts no worker: a click opens a tab that runs the fixed command "aacc open", which opens the board.
+// A worker that AACC queued: its title, its tool and how long it waits, then "start", what a click does and its
+// lead (its project when the lead is not known). The panel starts no worker: a click opens a tab that runs the fixed command "aacc open", which opens the board.
 function startRow(entry) {
-  const text = () => ["click opens the AACC board", entry().project].filter(Boolean).join(" · ");
+  const text = () => ["click opens the AACC board", entry().forLead || entry().project].filter(Boolean).join(" · ");
   // Each text ranks above the gap of its line, as in titleLine: a gap of the same rank would take half of the line.
   return HStack({ spacing: 6 }, [gutter(entry), VStack({ spacing: 4 }, [
     HStack({ spacing: 6 }, [
@@ -2276,6 +2345,9 @@ function agentRow(entry) {
         .font(11).monospaced().lineLimit(1).truncation("tail").layoutPriority(-1)
         .color(() => (hot() ? ORANGE : entry().done ? PURPLE_TEXT : META))
         .marginLeading(() => (entry().pills.length ? 5 : 0))]),
+      // A worker's card stands away from its lead, so it names the lead.
+      ...(isCard ? [Text(() => entry().forLead ?? "").font(11).monospaced().lineLimit(1).truncation("tail").layoutPriority(-1).color(META)
+        .marginLeading(() => (entry().pills.length ? 5 : 0))] : []),
       Spacer().layoutPriority(-2),
       // The model takes the width of its name, so the text before it gets the rest. Then two columns with
       // fixed widths, so context and cost line up down the list. The token count is in the detail lines.
@@ -2316,6 +2388,58 @@ function childRow(entry) {
     .frame({ maxWidth: "infinity" })
     .marginLeading(() => inset(entry)() + 12)
     .onTap(() => jump(entry()));
+}
+
+// The line under a lead: how many workers it has and what they do. What the owner can do for them is orange. A click opens
+// or folds the lines of the workers; with nothing to fold (each worker stands elsewhere, a search) it goes to the lead. A click back to what the
+// panel does by itself leaves the line to the panel again.
+function crewRow(entry) {
+  const toggle = () => setOpenCrew({ ...openCrew(), [entry().tabId]: !entry().open === entry().auto ? undefined : !entry().open });
+  return HStack({ spacing: 6 }, [
+    ZStack({}, [guide(entry, 18)]).frame({ width: 13 }),
+    Text(() => entry().text).font(10).monospaced().lineLimit(1).truncation("tail").layoutPriority(1).color(META),
+    Text(() => entry().alert).font(10).monospaced().lineLimit(1).fixedSize().color(ORANGE),
+    Spacer(),
+    ForEach({ items: () => entry().dots.map((c, i) => ({ id: String(i) + c, color: c })), key: (d) => d.id }, (d) => Circle({ size: 5 }).fill(() => d().color)),
+  ])
+    .paddingLeading(9).paddingTrailing(8).paddingVertical(1)
+    .cornerRadius(7).hoverBackground("#FFFFFF0D")
+    .frame({ maxWidth: "infinity" })
+    .marginLeading(inset(entry))
+    .onTap(() => (entry().folds ? toggle() : jump(entry())));
+}
+// What a worker does, in one word. Blue works, orange waits for the owner, purple is an end that the owner did not see; the
+// word of its last reply ("done", "blocked") says more than "finished", so it goes first.
+const workerWord = (r) => (r.stalled || r.look === "needs_input" || r.owed ? [r.stalled ? "quiet" : "waits", ORANGE]
+  : r.look === "working" ? ["working", BLUE_TEXT] : r.look === "ended" ? ["ended", META]
+  : r.said ? [r.said, r.said === "done" ? "#30D158" : "#FFD60A"] : r.done ? ["finished", PURPLE_TEXT] : ["idle", META]);
+// A worker under its lead, on one line: tree mark, dot, tool, task, then its state and its time, or "report" when its report
+// waits for the owner's paste. It is a session row all the same: the click, the menu and the details are those of any row.
+function workerRow(entry) {
+  const tool = () => { const t = String(entry().tool || entry().agent.kind || "session"); return t === "antigravity" ? "agy" : t; };
+  const task = () => entry().task || titleParts(entry).rest || String(titleParts(entry).name).replace(/^\[|\]$/g, "");
+  return HStack({ spacing: 0 }, [
+    ZStack({}, [guide(entry, 18)]).frame({ width: 13 }),
+    Text(() => (entry().last ? "└" : "├")).font(10).monospaced().fixedSize().color(META).marginLeading(6),
+    Circle({ size: 6 }).fill(() => dotColor(entry())).marginLeading(6),
+    Text(tool).font(10).monospaced().weight("medium").lineLimit(1).fixedSize().color(MODEL_INK).marginLeading(6),
+    Text(task).font(11).monospaced().lineLimit(1).truncation("tail").layoutPriority(2).marginLeading(6)
+      .color(() => (entry().look === "ended" ? META : TEXT2)).help(() => entry().tabTitle + " · " + entry().wsName),
+    ...pillRow(entry).slice(0, 1),
+    Spacer(),
+    Text(() => workerWord(entry())[0]).font(10).monospaced().lineLimit(1).fixedSize().color(() => workerWord(entry())[1]).marginLeading(6),
+    kidsBadge(entry).marginLeading(() => (entry().kids ? 6 : 0)),
+    cell(Text(() => (entry().due ? "report" : timeText(entry().agent, data.clock()?.epoch ?? 0, entry().look, entry().asked)))
+      .font(10).monospaced().lineLimit(1).color(() => (entry().due ? ORANGE : entry().focused ? TEXT2 : META)), 38, "trailing").marginLeading(6),
+    infoMark(entry).marginLeading(6),
+  ])
+    .paddingLeading(9).paddingTrailing(8).paddingVertical(2)
+    .background(rowBackground(entry))
+    .cornerRadius(7).hoverBackground("#FFFFFF0D")
+    .frame({ maxWidth: "infinity" })
+    .marginLeading(inset(entry))
+    .onTap(() => jump(entry()))
+    .contextMenu(rowMenu(entry));
 }
 
 // The view differs from the default: a chip, an account, the attention sort, one workspace, ended rows, or the
@@ -2491,6 +2615,8 @@ sidebar(() =>
         if (entry.kind === "detail") return detailRow(e);
         if (entry.kind === "packet") return packetRow(e);
         if (entry.kind === "start") return startRow(e);
+        if (entry.kind === "crew") return crewRow(e);
+        if (entry.kind === "worker") return workerRow(e);
         return agentRow(e);
       }
     )]),

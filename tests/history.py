@@ -908,6 +908,9 @@ ps_text = "\n".join([f"201 ttys001 claude CMUX_SURFACE_ID={tab_id(1)}", f"202 tt
                      f"{codex.pid} ttys003 codex CMUX_SURFACE_ID={tab_id(3)}", f"999999 ttys004 opencode CMUX_SURFACE_ID={tab_id(4)}",
                      # main-a1 leads an AACC worker: the command that waits for it runs in the tab of main-a1.
                      f"999998 ttys001 /opt/bin/python3 -P -m aacc wait --lead {'a' * 12} --db /x/piano.db HOME=/x CMUX_SURFACE_ID={tab_id(1)} X=1"])
+# An earlier pass learned that main-a1 started the Codex worker in tab 3: days ago, so its launch line no longer counts.
+write(watcher.STARTS_FILE, json.dumps({"crew": {tab_id(3): {
+    "at": 1, "block": ["/private/tmp/claude/session-prompts-x.md", "1", "0" * 16], "title": "Fix it now", "lead": "aaaaaaaa" + SID[8:], "who": f"codex@{tab_id(3)}"}}}))
 saved_aacc, watcher.AACC_DB = watcher.AACC_DB, os.path.join(e2e_home, "piano.db")
 lead_row = lambda card: (card, None, "lead", "lead", "Lead", "claude", "", None, "", "idle")
 aacc_board(watcher.AACC_DB, [
@@ -980,11 +983,13 @@ finally:
     watcher.AACC_DB = saved_aacc
 parts = {part.split(": ", 1)[0]: part for part in (described[-1].split(" | ") if described else [])}
 check("a whole pass lists the AACC workers that wait for the owner's Start, with a cleaned title and the time they were made (a reorder"
-      " changes the other time); not one that the board starts by itself, one that runs or one that was put away",
-      parts.get("@aacc") == f"@aacc: {'1' * 12}=codex=1800000000=shop api=Fix the login test now;"
-                            f"{'3' * 12}=grok=1800000000=shop api=Grant taken back;"
+      " changes the other time), and the tab of a lead that runs; not one that the board starts by itself, one that runs or one"
+      " that was put away",
+      parts.get("@aacc") == f"@aacc: {'1' * 12}=codex=1800000000=shop api=Fix the login test now={tab_id(1)};"
+                            f"{'3' * 12}=grok=1800000000=shop api=Grant taken back=;"
                             # The board starts workers by itself only for a lead that is still on it.
-                            f"{'6' * 12}=codex=1800000000=shop api=Lead put away")
+                            f"{'6' * 12}=codex=1800000000=shop api=Lead put away=")
+check("a whole pass links the tab of a worker, also a Codex one, to the tab of its lead", parts.get("@crew") == f"@crew: {tab_id(3)}={tab_id(1)}=Fix it now")
 # Each pass put one more label on such a title: one live title had grown to 43,000 characters.
 check("a whole pass gives an ended tab one label, whatever its name, and leaves a title that is right alone",
       [r for r in renamed if r[0] in ("surface:5", "surface:6", "surface:8")]
@@ -1249,7 +1254,7 @@ try:
         return hashlib.sha256(prompt.encode()).hexdigest()[:16]
 
     h1, h2, h3 = sha(common + "\nWork one."), sha(common + "\n" + evil), sha(common + "\nWork three.")
-    watcher.PACKET_LEADS[pk] = ("lead-1", time.time())
+    watcher.PACKET_LEADS[pk] = ("lead-1", time.time(), "sid-1")
     part = watcher.packets_part()
     items = [item for item in part[len("@packets: "):].split(";") if item.startswith(pk + "=")]
     check("a packet gives one item per Session block: path, number, lead, launch tab, prompt hash and a cleaned title, no prompt text",
@@ -1257,16 +1262,64 @@ try:
           and "Shared" not in part
           and "touch" not in part)
     check("a linked packet and one older than a day give no card", "-link.md" not in part and "-old.md" not in part)
-    watcher.PACKET_LEADS[pk] = ("lead-1", os.path.getmtime(pk) - 2 * watcher.LEAD_SLACK_SECONDS)
+    watcher.PACKET_LEADS[pk] = ("lead-1", os.path.getmtime(pk) - 2 * watcher.LEAD_SLACK_SECONDS, "sid-1")
     check("a packet changed after its lead's last write reads from unknown", f"{pk}=1=={h1}=" not in part
           and f"{pk}=1==={h1}=Build" in watcher.packets_part())
-    watcher.PACKET_LEADS["/private/tmp/claude/session-prompts-gone-" + pk_slug + ".md"] = ("old", 1)
+    watcher.PACKET_LEADS["/private/tmp/claude/session-prompts-gone-" + pk_slug + ".md"] = ("old", 1, "sid-old")
     watcher.leads_refresh({}, [])
     check("the lead of a packet that no longer exists is dropped", list(watcher.PACKET_LEADS) == [pk])
 
+    # The crew links: which tab leads which, and the worker's task. They go by tab and session id, so the name of a session
+    # does not matter.
+    pk_lead_tab = "AAAAAAAA-0000-0000-0000-000000000008"
+    pk_saved = watcher.STARTS_FILE, watcher.CACHE, watcher.LAUNCHES_FILE
+    watcher.STARTS_FILE, watcher.CACHE = os.path.join(pk_box, "crew.json"), {}
+    LEAD, WORKER, OTHER = ("sid-lead", "Reuse the shared memory (all tools)"), ("sid-work", "wk"), ("sid-other", "x")
+    link = [f"{pk_tab}={pk_lead_tab}=Shell text"]
+
+    def crew(sessions, tabs=(pk_tab, pk_lead_tab, "TAB-C")):
+        watcher.crew_refresh(sessions, set(tabs))
+        return list(watcher.CREW)
+
+    watcher.PACKET_LEADS[pk] = (LEAD[1], os.path.getmtime(pk) - 2 * watcher.LEAD_SLACK_SECONDS, LEAD[0])
+    check("a packet changed after its lead's last write links no worker", crew({pk_lead_tab: LEAD, pk_tab: WORKER}) == [])
+    watcher.PACKET_LEADS[pk] = (LEAD[1], time.time(), LEAD[0])
+    watcher.CACHE = {}
+    check("a worker links to its lead from its launch on, whatever the name of the lead", crew({pk_lead_tab: LEAD}) == link
+          and "@crew: " + link[0] in watcher.general_marks() and f"{pk}=2=={pk_tab}=" in watcher.packets_part())
+    check("the link stays when the worker's session starts", crew({pk_lead_tab: LEAD, pk_tab: WORKER}) == link)
+    watcher.CACHE = {}
+    crew({pk_lead_tab: LEAD, pk_tab: (f"codex@{pk_tab}", "")})
+    check("a Claude Code worker that read as Codex while it started is still that worker", crew({pk_lead_tab: LEAD, pk_tab: WORKER}) == link)
+    watcher.LAUNCHES_FILE = os.path.join(pk_box, "no-launches")
+    watcher.PACKET_LEADS.clear()
+    watcher.cache_save()
+    watcher.CACHE = None
+    check("the link stays as long as the worker's tab is open: after the day that a launch line counts, in a new pass, and when the"
+          " lead moved to another tab under another name", crew({"TAB-C": (LEAD[0], "renamed"), pk_tab: WORKER}) == [f"{pk_tab}=TAB-C=Shell text"])
+    check("another session in the worker's tab is not that worker", crew({pk_lead_tab: LEAD, pk_tab: OTHER}) == [])
+    check("a worker that ended keeps its link", crew({pk_lead_tab: LEAD}) == link)
+    check("no link when the lead runs in no tab, in two tabs, or in the worker's own tab",
+          crew({pk_tab: WORKER}) == crew({pk_lead_tab: LEAD, "TAB-C": LEAD, pk_tab: WORKER}) == crew({pk_tab: LEAD}) == [])
+    watcher.AACC_LEADS[(pk, "2", h2)] = ("", "sid-next")
+    check("the board's lead wins: a coordinator that starts again in a new session keeps its workers",
+          crew({pk_lead_tab: ("sid-next", "b"), pk_tab: WORKER}) == link)
+    watcher.AACC_LEADS.clear()
+    check("a closed tab is forgotten", crew({pk_lead_tab: LEAD}, [pk_lead_tab]) == [] and watcher.cache_load()["crew"] == {})
+    watcher.LAUNCHES_FILE = os.path.join(pk_box, "crew-launches")
+    with open(watcher.LAUNCHES_FILE, "w") as fh:
+        fh.write(f"{pk_tab}\t{pk}\t2\t{int(time.time()) - 60}\n")
+    watcher.PACKET_LEADS[pk] = (LEAD[1], time.time(), LEAD[0])
+    first = crew({pk_lead_tab: LEAD, pk_tab: WORKER})
+    with open(watcher.LAUNCHES_FILE, "a") as fh:
+        fh.write(f"{pk_tab}\t{pk}\t03\t{int(time.time()) - 30}\n")
+    check("a second launch in a tab takes the place of the first: its session is the worker now",
+          first == link and crew({pk_lead_tab: LEAD, pk_tab: OTHER}) == [f"{pk_tab}={pk_lead_tab}=Leading zero"] and watcher.cache_load()["crew"][pk_tab]["block"] == [pk, "03", h3])
+    watcher.STARTS_FILE, watcher.CACHE, watcher.LAUNCHES_FILE = pk_saved
+    watcher.PACKET_LEADS[pk] = ("lead-1", time.time(), "sid-1")
+
     # An AACC worker: AACC's own script wrote the packet, so no session's Write names it. The board knows the lead.
     pk_db = os.path.join(pk_box, "piano.db")
-    pk_lead_tab = "AAAAAAAA-0000-0000-0000-000000000008"
     aacc_board(pk_db, [("a" * 12, None, "lead", "lead", "Lead", "claude", "", None, "", "idle"),
                        ("b" * 12, None, "lead", "lead", "Board lead", "claude", pk_dash, 1, "", "idle"),
                        ("1" * 12, "a" * 12, "worker", "workers", "One", "codex", pk, 1, h1, "working"),
@@ -1323,7 +1376,7 @@ try:
     leads = watcher.packet_leads({1: ("lead-1", None, False, [], "", 0, sid), 2: ("older", None, False, [], "", 0, "22222222-2222-3333-4444-555555555555"),
                                   3: ("has space", None, False, [], "", 0, "x")}, [("K", "c1", "agy-ab", "", False, [], "idle", 0, "", "")])
     check("the lead is the session whose Write or Edit named the packet last, else an Antigravity writer",
-          leads == {pk: ("lead-1", 100), pk_old: ("agy-ab", 50.0)})
+          leads == {pk: ("lead-1", 100, sid), pk_old: ("agy-ab", 50.0, "c1")})
 
     tr_dir = os.path.join(agy_box, "brain", "c2", ".system_generated", "logs")
     os.makedirs(tr_dir)
