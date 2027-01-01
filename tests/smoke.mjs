@@ -1802,14 +1802,19 @@ check("Show Changes runs one fixed command in the session's repo, and a session 
     const set = (key, value) => (dir) => git(dir, "config", key, value);
     const hook = (dir, folder) => { fs.mkdirSync(path.join(dir, folder), { recursive: true }); fs.writeFileSync(path.join(dir, folder, "post-index-change"), "", { mode: 0o755 }); };
     const plain = repo("plain", set("remote.origin.url", "https://example.invalid/x"));
-    const open = [plain, repo("own-hooks-folder", set("core.hooksPath", ".husky"))];
+    const open = [plain, repo("own-hooks-folder", set("core.hooksPath", ".husky")), repo("usual-settings", (dir) => {
+      // The settings that git, gh, VS Code and Git LFS write for themselves.
+      for (const key of ["branch.a.b.remote", "branch.a.b.github-pr-owner-number", "branch.a.b.vscode-merge-base", "remote.up.stream.fetch", "remote.origin.gh-resolved",
+        "extensions.worktreeConfig", "lfs.repositoryformatversion", "submodule.active", "pull.rebase", "user.email"]) set(key, "false")(dir);
+    })];
     const refused = [repo("fsmonitor", set("core.fsmonitor", prog)), repo("textconv", set("diff.x.textconv", prog)), repo("filter", set("filter.x.clean", prog)),
       repo("bytes", (dir) => fs.appendFileSync(path.join(dir, ".git", "config"), Buffer.from("[diff \"\xff\"]\n\ttextconv = x\n", "latin1"))),
       // A diff in a partial clone downloads files, and the download runs more programs of the repo (uploadpack, sshCommand).
       repo("partial", set("remote.origin.promisor", "true")), repo("partial-extension", set("extensions.partialClone", "origin")), repo("hook", (dir) => hook(dir, ".git/hooks")),
       repo("hooks-path", (dir) => { set("core.hooksPath", ".husky")(dir); hook(dir, ".husky"); }), repo("submodule", (dir) => git(dir, "submodule", "--quiet", "add", plain, "sub")),
       repo("submodule-not-listed", (dir) => git(dir, "update-index", "--add", "--cacheinfo", "160000," + "1".repeat(40) + ",sub")),
-      repo("unreadable", (dir) => { fs.rmSync(path.join(dir, ".git"), { recursive: true }); fs.writeFileSync(path.join(dir, ".git"), "gitdir: /nowhere\n"); })];
+      repo("config-hook", set("hook.x.command", prog)), repo("lfs-extension", set("lfs.extension.x.clean", prog)), repo("diff-submodule", set("diff.submodule", "diff")),
+      repo("include", set("include.path", "/nowhere")), repo("looks-usual", set("remote.a.url.uploadpack", prog)), repo("unreadable", (dir) => { fs.rmSync(path.join(dir, ".git"), { recursive: true }); fs.writeFileSync(path.join(dir, ".git"), "gitdir: /nowhere\n"); })];
     // The check prints nothing: a name from the repo's config can hold codes that the terminal obeys.
     const stops = (dir) => {
       const r = spawnSync("sh", ["-c", guard], { cwd: dir, env });
