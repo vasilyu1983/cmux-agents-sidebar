@@ -13,7 +13,9 @@
 // sidebars/agents.js (used to check that a broken panel fails the test).
 // Not covered: pixel layout, fonts and colours as drawn, the Swift host, real cmux data.
 
+import { execFileSync, spawnSync } from "node:child_process";
 import fs from "node:fs";
+import os from "node:os";
 import path from "node:path";
 import vm from "node:vm";
 import { fileURLToPath } from "node:url";
@@ -1779,10 +1781,38 @@ check("Show Changes runs one fixed command in the session's repo, and a session 
   const calls = cmuxCalls().slice(before);
   must(calls.length === 1 && calls[0].method === "surface.create" && calls[0].params.workspace_id === WS
     && calls[0].params.working_directory === HOME + "/work/shop app", "Show Changes: " + JSON.stringify(calls));
-  // The check of the repo's own git config comes before the viewer: "cmux diff" runs the programs that it names.
-  must(calls[0].params.initial_command.startsWith("\"$SHELL\" -lic 'if git config --show-scope --name-only --get-regexp \"^(core[.]fsmonitor|diff[.].*[.]textconv|filter[.].*[.](clean|process))\" | grep -E \"^(local|worktree)\"; then cd; echo ")
-    && calls[0].params.initial_command.includes("; else SWIFT_DETERMINISTIC_HASHING=1 cmux diff --branch --workspace " + WS + " --surface " + W(1)
+  // The check of the repo comes before the viewer: the diff runs the programs that a repo sets for itself.
+  const [, guard] = calls[0].params.initial_command.match(/^"\$SHELL" -lic 'if (.*?); then cd; echo /) ?? [];
+  must(guard && calls[0].params.initial_command.includes("; else SWIFT_DETERMINISTIC_HASHING=1 cmux diff --branch --workspace " + WS + " --surface " + W(1)
     + " --cwd \"$PWD\" --focus true && exec cmux close-surface --surface \"$CMUX_SURFACE_ID\" --force; fi; exec env "), "command: " + calls[0].params.initial_command);
+  // The same check with real git: it refuses each way that ran a program in a test, and no ordinary repo.
+  const box = fs.mkdtempSync(path.join(os.tmpdir(), "changes-")), prog = path.join(box, "prog.sh");
+  const env = { PATH: process.env.PATH, HOME: box, GIT_CONFIG_NOSYSTEM: "1" };
+  const git = (dir, ...args) => execFileSync("git", ["-c", "user.name=t", "-c", "user.email=t@example.invalid", "-c", "protocol.file.allow=always", ...args], { cwd: dir, env, stdio: "pipe" });
+  const repo = (name, setUp) => {
+    const dir = path.join(box, name);
+    fs.mkdirSync(dir);
+    git(dir, "init", "-q");
+    git(dir, "commit", "-q", "--allow-empty", "-m", "first");
+    setUp(dir);
+    return dir;
+  };
+  try {
+    fs.writeFileSync(path.join(box, ".gitconfig"), "[filter \"lfs\"]\n\tclean = git-lfs clean\n");
+    const set = (key, value) => (dir) => git(dir, "config", key, value);
+    const hook = (dir, folder) => { fs.mkdirSync(path.join(dir, folder), { recursive: true }); fs.writeFileSync(path.join(dir, folder, "post-index-change"), "", { mode: 0o755 }); };
+    const plain = repo("plain", set("remote.origin.url", "https://example.invalid/x"));
+    const open = [plain, repo("own-hooks-folder", set("core.hooksPath", ".husky"))];
+    const refused = [repo("fsmonitor", set("core.fsmonitor", prog)), repo("textconv", set("diff.x.textconv", prog)), repo("filter", set("filter.x.clean", prog)),
+      repo("bytes", (dir) => fs.appendFileSync(path.join(dir, ".git", "config"), Buffer.from("[diff \"\xff\"]\n\ttextconv = x\n", "latin1"))),
+      repo("uploadpack", set("remote.origin.uploadpack", prog)), repo("hook", (dir) => hook(dir, ".git/hooks")),
+      repo("hooks-path", (dir) => { set("core.hooksPath", ".husky")(dir); hook(dir, ".husky"); }), repo("submodule", (dir) => git(dir, "submodule", "--quiet", "add", plain, "sub"))];
+    const stops = (dir) => spawnSync("sh", ["-c", guard], { cwd: dir, env }).status === 0;
+    must(open.every((dir) => !stops(dir)), "an ordinary repo is refused: " + open.filter(stops).map((d) => path.basename(d)));
+    must(refused.every(stops), "opened, though a program of the repo would run: " + refused.filter((d) => !stops(d)).map((d) => path.basename(d)));
+  } finally {
+    fs.rmSync(box, { recursive: true, force: true });
+  }
   ctx.__setData("workspaces", JSON.stringify(workspaces));
 });
 
