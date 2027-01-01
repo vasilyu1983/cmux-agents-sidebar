@@ -1714,10 +1714,10 @@ check("a packet makes no READY TO LAUNCH block or card", () => {
   ctx.__setData("workspaces", JSON.stringify(workspaces));
 });
 
-// Report back: a worker stands under its lead; a report gets "Paste report into <lead>", which runs only report-send.sh
-// with five ids in a tab of its own. No lead session id, a lead name on two tabs or no report gives no item (fail
-// closed: the session id comes by name); a pasted report leaves the lead's count.
-check("a worker's report counts in its lead's line, and Paste report runs only report-send.sh with ids", () => {
+// Report back: a worker stands under its lead; a report gets "Send report to <lead>", which runs only report-send.sh
+// with four ids in a tab of its own. No lead session id, a lead name on two tabs or no report gives no item (fail
+// closed: the session id comes by name); a report that was sent leaves the lead's count.
+check("a worker's report counts in its lead's line, and Send report runs only report-send.sh with ids", () => {
   const W = (n) => "99999999-0000-0000-0000-00000000000" + n, WS = "99999999-0000-0000-0000-0000000000AA";
   const SIDL = "aaaaaaaa-1111-2222-3333-444444444444", SIDW = "bbbbbbbb-1111-2222-3333-444444444444";
   const crewData = (worker, lead = "lead-1: sonnet · sess " + SIDL, more = []) => ctx.__setData("workspaces", JSON.stringify([{
@@ -1728,35 +1728,59 @@ check("a worker's report counts in its lead's line, and Paste report runs only r
     agents: [agent("lead-1", W(1), "idle", "claude"), agent("wk-2", W(2).toLowerCase(), "idle", "claude")], prs: [],
   }]));
   const texts = () => withText(() => true).map((n) => n.props.text);
-  const paste = () => withText((t) => t === "Paste report into lead-1");
+  const send = () => withText((t) => t === "Send report to lead-1");
   crewData("report ready");
   must(texts().includes("Write the report") && texts().includes("report") && texts().includes("1 report"), "no worker line or report count: " + texts().join(" | "));
-  must(paste().length === 1, "Paste report items: " + paste().length);
+  must(send().length === 1, "Send report items: " + send().length);
   const before = cmuxCalls().length;
-  tap(paste()[0]);
+  tap(send()[0]);
   const calls = cmuxCalls().slice(before);
   must(calls.length === 1 && calls[0].method === "surface.create" && calls[0].params.workspace_id === WS && String(calls[0].params.focus) === "false"
     && calls[0].params.initial_command === "\"$SHELL\" -lic '\"$HOME/.config/cmux/scripts/report-send.sh\" "
-      + [W(2).toLowerCase(), SIDW, W(1), WS, SIDL].join(" ") + "'", "Paste report: " + JSON.stringify(calls));
+      + [W(2).toLowerCase(), SIDW, W(1), SIDL].join(" ") + "'", "Send report: " + JSON.stringify(calls));
   for (const m of withText((t) => t === "›")) tap(m);
   mustContain(textOf(), "wk-2 idle (report)");
-  mustContain(textOf(), "ready: Paste report into lead-1 (row menu)");
-  crewData("report pasted");
+  mustContain(textOf(), "ready: Send report to lead-1 (row menu)");
+  crewData("report sent");
   tap(tapTarget(withText((t) => t.includes("1 worker"))[0]));  // a worker with nothing to say folds into the line of its lead
-  must(texts().includes("pasted") && !texts().includes("1 report"), "a pasted report still counts: " + texts().join(" | "));
-  must(paste().length === 0, "a pasted report still offers Paste: " + paste().length);
+  must(texts().includes("sent") && !texts().includes("1 report"), "a report that was sent still counts: " + texts().join(" | "));
+  must(send().length === 0, "a report that was sent still offers Send: " + send().length);
   crewData("report unsafe-hidden");
-  must(texts().includes("unsafe") && paste().length === 1, "an unsafe report: " + texts().join(" | "));
+  must(texts().includes("unsafe") && send().length === 1, "an unsafe report: " + texts().join(" | "));
   mustContain(textOf(), "copied: unsafe text (hidden characters)");
   crewData("report nolead");
   must(texts().includes("no lead"), "a report with no lead record: " + texts().join(" | "));
   mustContain(textOf(), "copied: no Claude Code record of lead-1");
   crewData("report ready", "lead-1: sonnet");
-  must(texts().includes("Write the report") && paste().length === 0, "a lead with no session id got a Paste item");
+  must(texts().includes("Write the report") && send().length === 0, "a lead with no session id got a Send item");
   crewData("report ready", undefined, [tab(3, "[lead-1] other", { id: W(3) })]);
-  must(texts().includes("Write the report") && paste().length === 0, "a lead name on two tabs got a Paste item, or lost its worker");
+  must(texts().includes("Write the report") && send().length === 0, "a lead name on two tabs got a Send item, or lost its worker");
   crewData("");
-  must(texts().includes("Write the report") && paste().length === 0, "a worker with no report got a Paste item");
+  must(texts().includes("Write the report") && send().length === 0, "a worker with no report got a Send item");
+  ctx.__setData("workspaces", JSON.stringify(workspaces));
+});
+
+// "Show Changes" opens cmux's own diff viewer on the repo that the watcher names. The folder is text from a file path, so
+// it goes only as the tab's folder and never into the command; a folder with other characters gives no item.
+check("Show Changes runs one fixed command in the session's repo, and a session with no safe repo has no item", () => {
+  const W = (n) => "99999999-0000-0000-0000-00000000000" + n, WS = "99999999-0000-0000-0000-0000000000AA";
+  const show = (repo) => {
+    ctx.__setData("workspaces", JSON.stringify([{
+      id: WS, title: "shop", directory: "/work", color: "#336699", selected: true, unread: 0, prs: [],
+      description: ["/work", "@home: " + HOME, "app-1: opus" + (repo ? " · repo " + repo : "")].join(" | "),
+      tabs: [tab(1, "[app-1] t", { id: W(1) })], agents: [agent("app-1", W(1), "idle", "claude")],
+    }]));
+    return withText((t) => t === "Show Changes");
+  };
+  for (const repo of ["", "/work/$(id)", "/work/a'b", "/work/../etc", "work/shop"]) must(show(repo).length === 0, "an item for the repo \"" + repo + "\"");
+  must(withText((t) => t === "opus").length >= 1, "the repo took the place of the model");
+  const item = show("~/work/shop app")[0], before = cmuxCalls().length;
+  tap(item);
+  const calls = cmuxCalls().slice(before);
+  must(calls.length === 1 && calls[0].method === "surface.create" && calls[0].params.workspace_id === WS
+    && calls[0].params.working_directory === HOME + "/work/shop app", "Show Changes: " + JSON.stringify(calls));
+  must(calls[0].params.initial_command.startsWith("\"$SHELL\" -lic 'SWIFT_DETERMINISTIC_HASHING=1 cmux diff --branch --workspace " + WS + " --surface " + W(1)
+    + " --cwd \"$PWD\" --focus true && exec cmux close-surface --surface \"$CMUX_SURFACE_ID\" --force; exec env "), "command: " + calls[0].params.initial_command);
   ctx.__setData("workspaces", JSON.stringify(workspaces));
 });
 
@@ -1896,19 +1920,17 @@ check("workers that are all done fold into the line of their lead; a click opens
   tap(tapTarget(teamLine()));
   must(teamLine().props.text.startsWith("▸") && has("Write the tests") === 0, "a second click does not fold the team");
 });
-check("a report that cannot be pasted any more asks nothing of the owner, and its worker folds", () => {
-  for (const fields of ["report copied", "report unconfirmed"]) {
-    team({ links: [LINKS[1]], fields });
-    must(has("1 report") === 1 && has("report") === 1 && has("Write the tests") === 1, "a report that can still be pasted does not show: " + fields);
-  }
+check("a report that cannot be sent any more asks nothing of the owner, and its worker folds", () => {
+  team({ links: [LINKS[1]], fields: "report unconfirmed" });
+  must(has("1 report") === 1 && has("report") === 1 && has("Write the tests") === 1, "a report that can still be sent does not show");
   // Refused for good and copied, or a lead with no session id (Codex): there is no later click that could clear the count.
-  for (const over of [{ fields: "report unsafe-tag" }, { fields: "report nolead" }, { fields: "report pasted" }, { fields: "report ready", sess: "" }]) {
+  for (const over of [{ fields: "report unsafe-tag" }, { fields: "report nolead" }, { fields: "report sent" }, { fields: "report ready", sess: "" }]) {
     team({ links: [LINKS[1]], ...over });
     must(has("1 report") === 0 && teamLine().props.text === "▸ 1 worker · 1 idle", "a report with nothing left to do: " + JSON.stringify(over) + " " + teamLine().props.text);
   }
   // The result of a try comes before the other marks of the worker.
-  team({ fields: "ctx 91% · report copied" });
-  must(has("copied") === 1, "the worker's line does not say what became of the paste: " + shownTeam());
+  team({ fields: "ctx 91% · report unconfirmed" });
+  must(has("unconfirm…") === 1, "the worker's line does not say what became of the report: " + shownTeam());
 });
 check("the line of a lead stays narrow with many workers, and folds nothing while a search or a filter is on", () => {
   const ws = (tabs, links) => ({ id: "ws-many", title: "many", directory: "/work/many", color: "#336699", selected: true, unread: 0, prs: [],

@@ -266,11 +266,12 @@ function sessionsOf(w) {
       // An ended tab (its session has gone): "ended", "sess <id>", "dir <folder>", "home <Claude Code folder>".
       // A field that does not have this form is left out.
       else if (f === "ended" || f === "gone" || f === "safe") s[f] = true;
-      // "report ready": the last reply is a worker's report; "report pasted" (copied, unconfirmed): what
+      // "report ready": the last reply is a worker's report; "report sent" (nolead, unconfirmed): what
       // report-send.sh did with it. A word only; the report text never reaches the description.
-      else if (f.startsWith("report ")) { const m = /^report (ready|pasted|copied|unsafe-hidden|unsafe-tag|unsafe-long|nolead|unconfirmed)$/.exec(f); if (m) s.report = m[1]; }
+      else if (f.startsWith("report ")) { const m = /^report (ready|sent|unsafe-hidden|unsafe-tag|unsafe-long|nolead|unconfirmed)$/.exec(f); if (m) s.report = m[1]; }
       else if (f.startsWith("sess ")) { if (/^sess [0-9a-f-]{36}$/.test(f)) s.sid = f.slice(5); }
-      else if (/^(dir|home|last|brief) /.test(f)) { const m = /^(dir|home|last|brief) ([~/][^\t]{0,199})$/.exec(f); if (m) s[m[1]] = m[2]; }
+      // "repo ~/work/app": the git checkout that the session works in, for "Show Changes".
+      else if (/^(dir|home|last|brief|repo) /.test(f)) { const m = /^(dir|home|last|brief|repo) ([~/][^\t]{0,199})$/.exec(f); if (m) s[m[1]] = m[2]; }
       else if (f.startsWith("screen ")) {
         // "screen asks": the state read from the terminal screen, for a tool that publishes no state.
         // Only "working", "asks" and "idle" count; another form is left out.
@@ -490,8 +491,8 @@ function pillsOf(a, sess, w) {
   plain("lead", sess.lead ? "← " + sess.lead : "");
   // The state word of the last reply, so "is it done?" needs no question. Only after the turn ended.
   if (sess.look === "idle") add("said", sess.said, sess.said === "done" ? "#30D158" : "#FFD60A", NEUTRAL, "the last reply starts with this word");
-  // A lead with reports of its workers that are not pasted yet (the line under the lead says it, but the view by state
-  // has no such line); a worker's report that was pasted, copied or not.
+  // A lead with reports of its workers that are not sent yet (the line under the lead says it, but the view by state
+  // has no such line); a worker's report that was sent, copied or not.
   if (byState()) add("reports", sess.reports ? sess.reports + (sess.reports > 1 ? " reports" : " report") : "", ORANGE);
   plain("report", sess.lead && sess.report !== "ready" ? (sess.report === "nolead" ? "no lead" : String(sess.report ?? "").startsWith("unsafe") ? "unsafe" : sess.report ?? "") : "");
   plain("ahead", sess.ahead > 0 ? "↑" + sess.ahead : "");
@@ -615,7 +616,7 @@ const crew = computed(() => {
       tabs[String(t.id ?? "").toUpperCase()] = { tabId: String(t.id ?? ""), wsId: w.id, title, name: title || String(a?.kind ?? "") || "session", a, sess };
     }
   }
-  // The session id of a lead comes by its name, so a name on two tabs gives none, and then no report can be pasted.
+  // The session id of a lead comes by its name, so a name on two tabs gives none, and then no report can be sent.
   const leadAt = (id) => leads[id] ??= { name: tabs[id].name, tabId: tabs[id].tabId, wsId: tabs[id].wsId,
     sid: seen[tabs[id].title] > 1 ? "" : tabs[id].sess.sid ?? "", queued: 0, workers: [] };
   for (const w of all) {
@@ -634,27 +635,26 @@ const crew = computed(() => {
 });
 // The details line of a worker's report, by the word from the watcher.
 const REPORT_LINE = {
-  ready: (lead) => "ready: Paste report into " + lead + " (row menu)",
-  pasted: (lead) => "pasted into " + lead + ": press Enter there to send it",
-  copied: () => "copied: lead busy; paste it when the lead is idle",
+  ready: (lead) => "ready: Send report to " + lead + " (row menu)",
+  sent: (lead) => "sent to " + lead + ": a busy lead reads it during its work",
   "unsafe-hidden": () => "copied: unsafe text (hidden characters); read it before you paste it",
   "unsafe-tag": () => "copied: unsafe text (closing tag); read it before you paste it",
-  "unsafe-long": () => "copied: unsafe text (over 200 KB); read it before you paste it",
+  "unsafe-long": () => "copied: unsafe text (over 32 KB); read it before you paste it",
   nolead: (lead) => "copied: no Claude Code record of " + lead + "; paste it by hand",
-  unconfirmed: () => "unconfirmed: the paste failed; the report was copied when it could be",
+  unconfirmed: () => "unconfirmed: cmux took no message; the report was copied when it could be",
 };
-// A report waits for the owner while a paste into its lead can still work: not after a paste, not when the script refused the
-// text for good (unsafe, no record of the lead) and copied it, and not when the lead has no session id to paste into.
-const reportDue = (report, leadSid) => Boolean(leadSid && /^(?:ready|copied|unconfirmed)$/.test(report ?? ""));
-// The ids that report-send.sh gets for a worker's report, or null: the worker's tab and session, the lead's tab,
-// workspace and session. Only ids of these forms reach the shell.
+// A report waits for the owner while a message to its lead can still work: not after it was sent, not when the script refused
+// the text for good (unsafe, no record of the lead) and copied it, and not when the lead has no session id.
+const reportDue = (report, leadSid) => Boolean(leadSid && /^(?:ready|unconfirmed)$/.test(report ?? ""));
+// The ids that report-send.sh gets for a worker's report, or null: the worker's tab and session, the lead's tab
+// and session. Only ids of these forms reach the shell.
 const ID = /^[0-9A-Fa-f-]{36}$/, SID = /^[0-9a-f-]{36}$/;
 function reportTarget(sess, tab) {
   const lead = crew().leads[sess.leadTab];
-  // After "pasted" the report is in the lead's prompt: a second paste would be refused and read as a failure.
-  if (!sess.report || sess.report === "pasted" || !lead) return null;
-  const t = { lead: sess.lead, workerTab: String(tab?.id ?? ""), workerSid: sess.sid ?? "", leadTab: lead.tabId, leadWs: lead.wsId, leadSid: lead.sid };
-  return ID.test(t.workerTab) && SID.test(t.workerSid) && ID.test(t.leadTab) && ID.test(t.leadWs) && SID.test(t.leadSid) ? t : null;
+  // After "sent" the lead has the report: a second click would send it twice.
+  if (!sess.report || sess.report === "sent" || !lead) return null;
+  const t = { lead: sess.lead, workerTab: String(tab?.id ?? ""), workerSid: sess.sid ?? "", leadTab: lead.tabId, leadSid: lead.sid };
+  return ID.test(t.workerTab) && SID.test(t.workerSid) && ID.test(t.leadTab) && SID.test(t.leadSid) ? t : null;
 }
 // The cards, with "launched" from the watcher or from this panel. The key holds that state and the tools of the
 // menu, because a card is built once per key.
@@ -696,7 +696,7 @@ const view = computed(() => {
   const teams = {};  // lead's tab id -> the rows that stand under the lead, filled below
   // Under a lead: one line that counts its workers, then a line for each worker that stands here. A worker that stands
   // elsewhere (NEEDS YOU, PINNED) or waits for a Start is in the count only. The lines are open while there is something
-  // to follow (a worker that works, is not done or is blocked, an end that the owner did not see, a report to paste) and
+  // to follow (a worker that works, is not done or is blocked, an end that the owner did not see, a report to send) and
   // fold by themselves after that; a click on the line decides otherwise. The fold and the count are those of Orca's
   // nested sessions.
   const expandTeam = (r, into) => {
@@ -719,8 +719,8 @@ const view = computed(() => {
       dots: open ? [] : lines.slice(0, 6).map(dotColor),  // more of them would make the row wider than a narrow panel
     });
     if (open) lines.forEach((x, i) => expand({ ...x, key: "w:" + (r.needsCard ? "n:" : "") + x.key, kind: "worker", wsColor: r.wsColor, last: i === lines.length - 1,
-      // One pill. The result of a paste that did not work comes first: the owner has just asked for it.
-      pills: cappedPills([x.rawPills.find((p) => p.id === "report" && p.text !== "pasted") ?? x.rawPills.find((p) => /^(?:wrong|pr|health|ctx|report)$/.test(p.id))].filter(Boolean)) }, into));
+      // One pill. The result of a report that was not sent comes first: the owner has just asked for it.
+      pills: cappedPills([x.rawPills.find((p) => p.id === "report" && p.text !== "sent") ?? x.rawPills.find((p) => /^(?:wrong|pr|health|ctx|report)$/.test(p.id))].filter(Boolean)) }, into));
   };
   // A row, then its detail lines and its subagent rows when the owner opened them, then its workers.
   const expand = (r, into) => {
@@ -796,7 +796,7 @@ const view = computed(() => {
       const sess = earlier ? {} : { ...(models[sessionName(tabTitle)] ?? {}), ...(models[String(tab?.id ?? "").toUpperCase()] ?? {}) };
       if (!sess.acct) sess.acct = accountMarks().tabs[String(tab?.id ?? "").toUpperCase()] ?? "";
       sess.look = lookOf(a, sess);
-      // A worker: its lead, by tab and name. A lead: its workers' reports not pasted yet ("1 report").
+      // A worker: its lead, by tab and name. A lead: its workers' reports not sent yet ("1 report").
       const tabId = earlier ? "" : String(tab?.id ?? "").toUpperCase();
       const link = crew().leadOf[tabId];
       sess.leadTab = link?.tab ?? "";
@@ -882,6 +882,7 @@ const view = computed(() => {
         stalled,
         cold: sess.look === "idle" ? String(sess.cold ?? "").replace(/^cold /, "❄") : "",
         folder: String(a.directory ?? ""),
+        repo: fullDir(sess.repo),
         resume: resumeOf(sess),
         sid: sess.sid ?? "",
         due: reportDue(sess.report, crew().leads[sess.leadTab]?.sid),
@@ -909,7 +910,7 @@ const view = computed(() => {
         wait: agentsWait ? "agents running" : sess.look === "needs_input" ? sess.wait ?? "" : "",
         // The menu of the row is built with it, so the key also carries the files of "Open config".
         // With the tab: cmux can give two sessions of one tool the same id, and then one row would take the place of the other.
-        key: "a:" + w.id + ":" + a.id + ":" + a.panelId + ":" + cfgKey(w.id) + (reportTo ? ":r" + reportTo.lead : ""),
+        key: "a:" + w.id + ":" + a.id + ":" + a.panelId + ":" + cfgKey(w.id) + (reportTo ? ":r" + reportTo.lead : "") + (fullDir(sess.repo) ? ":d" : ""),
         kind: "agent",
         focused: !earlier && Boolean(w.selected && tab?.focused),
         unread: !earlier && Boolean(tab?.hasUnread),
@@ -1479,13 +1480,7 @@ function hiveSubs(subs) {
 // view: the view that the page opens on ("timeline", "limits", ...); without it, the view that the page had last.
 // sel: a session name that the Timeline view marks.
 function hiveUrl(mark, view, sel) {
-  const all = data.workspaces() ?? [];
-  // The home folder comes from label-tabs.py ("@home: ..." in a description), not from a folder that an agent reports.
-  let home = "";
-  for (const w of all) {
-    const found = /(?:^| \| )@home: (\/Users\/[A-Za-z0-9._-]{1,64})(?: \| |$)/.exec(descOf(w));
-    if (found) { home = found[1]; break; }
-  }
+  const all = data.workspaces() ?? [], home = homeDir();
   const ws = [];
   for (const w of all) {
     const models = sessionsOf(w);
@@ -1554,29 +1549,25 @@ function jump(row) {
   else cmux("workspace.select", { workspace_id: row.wsId });
 }
 
+// The home folder comes from label-tabs.py ("@home: ..." in a description), not from a folder that an agent reports.
+function homeDir() {
+  for (const w of data.workspaces() ?? []) {
+    const found = /(?:^| \| )@home: (\/Users\/[A-Za-z0-9._-]{1,64})(?: \| |$)/.exec(descOf(w));
+    if (found) return found[1];
+  }
+  return "";
+}
+// A folder for surface.create, whole ("~/" opened), or "" when it holds a character that a folder here never needs.
+function fullDir(path) {
+  const s = String(path ?? "").trim(), full = s.startsWith("~/") ? (homeDir() || "~") + s.slice(1) : s;
+  return /^\/[A-Za-z0-9._\/ -]{1,300}$/.test(full) && !/(?:^|\/)\.\.(?:\/|$)/.test(full) ? full : "";
+}
 // Target folder of a workspace, for surface.create so a tab opened from another workspace's menu starts in that
 // workspace's folder rather than inheriting the currently focused tab's folder.
 function wsDir(wsId) {
-  const all = data.workspaces() ?? [];
-  const w = all.find((x) => x.id === wsId);
+  const w = (data.workspaces() ?? []).find((x) => x.id === wsId);
   if (!w) return "";
-  let home = "";
-  for (const x of all) {
-    const found = /(?:^| \| )@home: (\/Users\/[A-Za-z0-9._-]{1,64})(?: \| |$)/.exec(descOf(x));
-    if (found) { home = found[1]; break; }
-  }
-  const head = descHead(w);
-  const cands = [
-    head.startsWith("~/") && home ? home + head.slice(1) : head.startsWith("/") ? head : "",
-    w.directory ?? "",
-    ...(w.tabs ?? []).map((t) => t.directory ?? ""),
-    ...(w.agents ?? []).map((a) => a.directory ?? ""),
-  ];
-  for (const c of cands) {
-    const s = String(c ?? "").trim();
-    if (/^\/[A-Za-z0-9._\/ -]{1,300}$/.test(s) && !/(?:^|\/)\.\.(?:\/|$)/.test(s)) return s;
-  }
-  return "";
+  return [descHead(w), w.directory, ...(w.tabs ?? []).map((t) => t.directory), ...(w.agents ?? []).map((a) => a.directory)].map(fullDir).find(Boolean) ?? "";
 }
 // Opens a new terminal tab in a workspace and focuses it. "surface.create" with these parameters comes from another
 // published panel and is not checked here yet. Nothing is typed into the tab: the panel does not reliably learn its id.
@@ -1618,15 +1609,25 @@ function launchPacket(pk, item, profile) {
 // one checked command word (EXTRA_CMD), with no account and no argument. The login shell runs it
 // (your PATH), and a shell stays in the tab when the tool ends. "initial_command" checked with `cmux rpc`, 2026-11-15.
 // A profile adds AGENT_PROFILE=<name> (checked by PROFILE, and only for a LAUNCH tool that lists it).
-// "Paste report into <lead>": a tab of its own, not focused, runs only report-send.sh with five ids. The script reads
-// the report from the worker's transcript now, pastes it into the lead's prompt (never presses Enter) or copies it,
+// "Send report to <lead>": a tab of its own, not focused, runs only report-send.sh with four ids. The script reads
+// the report from the worker's transcript now, sends it to the lead's tab as a cmux agent message or copies it,
 // records one word for the watcher, and closes its tab. No report text passes through this panel.
 function sendReport(row) {
   const t = row.reportTo;
   if (!t) return;
-  const ids = [t.workerTab, t.workerSid, t.leadTab, t.leadWs, t.leadSid];
-  if (!ID.test(ids[0]) || !SID.test(ids[1]) || !ID.test(ids[2]) || !ID.test(ids[3]) || !SID.test(ids[4])) return;
+  const ids = [t.workerTab, t.workerSid, t.leadTab, t.leadSid];
+  if (!ID.test(ids[0]) || !SID.test(ids[1]) || !ID.test(ids[2]) || !SID.test(ids[3])) return;
   cmux("surface.create", { workspace_id: row.wsId, focus: false, initial_command: '"$SHELL" -lic \'"$HOME/.config/cmux/scripts/report-send.sh" ' + ids.join(" ") + "'" });
+}
+// "Show Changes": a tab in the session's repo that runs only "cmux diff", cmux's own viewer, beside the session's tab. It
+// opens on the branch's changes; the viewer itself switches to the uncommitted or the last turn's ones. The folder goes as
+// a parameter, never into the command, and the two ids are checked. The tab closes when the viewer is open, and stays
+// with the error when it is not. SWIFT_DETERMINISTIC_HASHING: without it "cmux diff" of cmux 0.65.2 fails at random
+// with "Broken pipe" (manaflow-ai/cmux issue 40251; report-send.sh says why).
+function showChanges(row) {
+  if (!row.repo || !ID.test(row.wsId) || !ID.test(row.tabId)) return;
+  const run = "SWIFT_DETERMINISTIC_HASHING=1 cmux diff --branch --workspace " + row.wsId + " --surface " + row.tabId + ' --cwd "$PWD" --focus true && exec cmux close-surface --surface "$CMUX_SURFACE_ID" --force; ';
+  cmux("surface.create", { workspace_id: row.wsId, focus: true, working_directory: row.repo, initial_command: '"$SHELL" -lic \'' + run + STAY_SHELL + "'" });
 }
 // Open Packet: a tab that shows the packet in less, read-only (LESSSECURE turns off its editor and shell commands),
 // in the same workspace as Launch. An empty LESS drops options of the login shell such as -R, so an escape sequence
@@ -2057,6 +2058,7 @@ function rowMenu(entry) {
     // No item when the session has no PR: the menu cannot grey an item out.
     ...(entry().prText ? [Button(() => "Copy PR " + String(entry().prText).split(" ")[0], () => clipboard.write(String(entry().prText).split(" ")[0]))] : []),
     Divider(),
+    ...(entry().repo ? [Button("Show Changes", () => showChanges(entry()))] : []),
     // Every view, in the page's tab order and with its tab name. Hive and Timeline mark this session; the
     // others show all sessions, as they ignore the selection.
     Menu("Show in Views", [
@@ -2077,7 +2079,7 @@ function rowMenu(entry) {
     ? Button(() => "Send " + cmd.usage + (idle() ? "" : " (session busy)"), () => sendCommand(entry(), cmd.usage))
     : Button("Copy " + cmd.usage, () => clipboard.write(cmd.usage)));
   // A worker's report reaches its lead only on this click (sendReport).
-  if (entry().reportTo) items.push(Divider(), Button("Paste report into " + entry().reportTo.lead, () => sendReport(entry())));
+  if (entry().reportTo) items.push(Divider(), Button("Send report to " + entry().reportTo.lead, () => sendReport(entry())));
   // The Yes item says when the session is busy, and when its tool cannot bring it back (Claude and Antigravity can resume).
   const closeNote = () => {
     const a = entry().agent, s = entry().look === "working" ? "working" : entry().look === "needs_input" ? "waiting" : "";
