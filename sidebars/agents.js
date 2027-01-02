@@ -1671,7 +1671,7 @@ function sendReport(row) {
 // "command": an alias or a function of the login shell ("grep" as another tool) must not answer for the program.
 const SAFE_KEYS = '(branch|user|pull)[.].*|core[.](bare|filemode|hookspath|ignorecase|logallrefupdates|precomposeunicode|repositoryformatversion|sparsecheckout|sparsecheckoutcone|symlinks)|extensions[.](objectformat|refstorage|worktreeconfig)|lfs[.]repositoryformatversion|remote[.].*[.](fetch|gh-resolved|pushurl|url)|submodule[.](active|.*[.]url)';
 const OWN_PROGRAMS = '! command git config --list >/dev/null 2>&1'
-  + ' || [ "$(command git rev-parse --show-toplevel 2>/dev/null)" != "$(pwd -P)" ]'
+  + ' || ! [ "$(command git rev-parse --show-toplevel 2>/dev/null)" -ef . ]'
   + ' || command git config --show-scope --name-only --list | LC_ALL=C command grep -E "^(local|worktree)" | LC_ALL=C command grep -vE "^[a-z]+[[:space:]](' + SAFE_KEYS + ')$" >/dev/null'
   + ' || [ -e "$(command git rev-parse --git-path hooks/post-index-change)" ]'
   + ' || command git ls-files --stage | command grep "^160000 " >/dev/null';

@@ -1905,7 +1905,9 @@ check("Show Changes runs one fixed command in the session's repo, and a session 
     const set = (key, value) => (dir) => git(dir, "config", key, value);
     const hook = (dir, folder) => { fs.mkdirSync(path.join(dir, folder), { recursive: true }); fs.writeFileSync(path.join(dir, folder, "post-index-change"), "", { mode: 0o755 }); };
     const plain = repo("plain", set("remote.origin.url", "https://example.invalid/x"));
-    const open = [plain, repo("own-hooks-folder", set("core.hooksPath", ".husky")), repo("usual-settings", (dir) => {
+    // The same folder in another letter case, as a session can name it (on a disk that ignores the case, the usual one on a Mac).
+    const shout = path.join(box, "PLAIN");
+    const open = [plain, ...(fs.existsSync(shout) ? [shout] : []), repo("own-hooks-folder", set("core.hooksPath", ".husky")), repo("usual-settings", (dir) => {
       // The settings that git, gh, VS Code and Git LFS write for themselves.
       for (const key of ["branch.a.b.remote", "branch.a.b.github-pr-owner-number", "branch.a.b.vscode-merge-base", "remote.up.stream.fetch", "remote.origin.gh-resolved",
         "extensions.worktreeConfig", "lfs.repositoryformatversion", "submodule.active", "pull.rebase", "user.email"]) set(key, "false")(dir);
@@ -1922,7 +1924,7 @@ check("Show Changes runs one fixed command in the session's repo, and a session 
       repo("include", set("include.path", "/nowhere")), repo("looks-usual", set("remote.a.url.uploadpack", prog)), repo("unreadable", (dir) => { fs.rmSync(path.join(dir, ".git"), { recursive: true }); fs.writeFileSync(path.join(dir, ".git"), "gitdir: /nowhere\n"); })];
     // The check prints nothing: a name from the repo's config can hold codes that the terminal obeys.
     const stops = (dir) => {
-      const r = spawnSync("sh", ["-c", guard], { cwd: dir, env });
+      const r = spawnSync("sh", ["-c", guard], { cwd: dir, env: { ...env, PWD: dir } });
       must(r.stdout.length + r.stderr.length === 0, path.basename(dir) + ": the check prints " + r.stdout + r.stderr);
       return r.status === 0;
     };
@@ -2170,6 +2172,8 @@ check("a session that runs outside cmux has a row and is in the head counts; a t
   // The one that waits is a card, as a session in a tab is; a wait of more than a day goes back to the block.
   const block = (name) => { const texts = withText(() => true).map((n) => n.props.text); return texts.slice(0, texts.indexOf("[" + name + "]")).filter((t) => ["NEEDS YOU", "OUTSIDE CMUX"].includes(t)).pop(); };
   must(block("far-g8") === "NEEDS YOU" && block("tokens report") === "OUTSIDE CMUX", "a session outside cmux that waits is no card: " + block("far-g8"));
+  const outsideCount = () => { const texts = withText(() => true).map((n) => n.props.text); return texts[texts.indexOf("OUTSIDE CMUX") + 1]; };
+  must(outsideCount() === "1", "the block also counts the one that is a card: " + outsideCount());
   outside(item(206, "VS Code", "idle", "tokens report"), item(208, "background", "needs_input", "far-g8", "").replace(String(EPOCH - 300), String(EPOCH - 90000)));
   must(shown("1 older than a day") === 1 && shown("[far-g8]") === 1 && block("far-g8") === "OUTSIDE CMUX", "an old wait outside cmux is a card, or is gone: " + block("far-g8"));
   outside(item(206, "VS Code", "idle", "tokens report"), item(208, "background", "needs_input", "far-g8", ""));
