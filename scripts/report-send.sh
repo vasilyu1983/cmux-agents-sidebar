@@ -7,8 +7,8 @@
 # Only ids reach this script, and each is checked again here. label-tabs.py --report reads the report from the
 # worker's transcript now; the text stays in this script's memory and reaches cmux or pbcopy on stdin, never inside a
 # shell string. The record in ~/.cache/cmux-agents/reports holds the worker's tab id, one word and the reply's id:
-# "sent" (cmux took the message); "unsafe-hidden|tag|long" (never sent) or "nolead" (no Claude Code record of the
-# lead), each copied instead; or "unconfirmed" (cmux took no message, copied when it could be, or the last reply is no
+# "sent" (cmux took the message); "unsafe-hidden|tag|long" (never sent) or "nolead" (the lead's session does not run in
+# its tab now), each copied instead; or "unconfirmed" (cmux took no message, copied when it could be, or the last reply is no
 # report). The tab closes itself at the end.
 set -u
 here="$(cd "$(dirname "$0")" && pwd)"
@@ -29,7 +29,7 @@ fi
 worker_tab="$1"; worker_sid="$2"; lead_tab="$3"; lead_sid="$4"
 
 status=unconfirmed; reply=-
-if out="$(python3 "$here/label-tabs.py" --report "$worker_sid" "$lead_sid")"; then
+if out="$(python3 "$here/label-tabs.py" --report "$worker_sid" "$lead_sid" "$lead_tab")"; then
   head="${out%%$'\n'*}"; text="${out#*$'\n'}"
   mode="${head%% *}"; reply="${head#* }"
   [[ "$reply" =~ $sid ]] || reply=-

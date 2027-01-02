@@ -490,7 +490,7 @@ check("Codex tool calls are counted by name", tools == {"tl": [["exec", 2], ["sp
 check("a folder with no setup gives nothing", watcher.setup_inventory(os.path.join(box, "codex")) == {})
 
 with contextlib.redirect_stderr(errors):
-    names = watcher.claude_names()
+    names = watcher.claude_names(set())
 # Outside a git checkout the transcripts decide: the fallback of the overlap check.
 overlaps = watcher.overlap_marks({pid: (info[0], info[6], [watcher.FOLDERS.get(info[6], "")]) for pid, info in names.items()}, time.time())
 check("two sessions that edited one file in the last 6 hours overlap on it, an older edit does not",
@@ -929,9 +929,16 @@ for pid, record in ((206, {"name": "tokens report; the = plan", "status": "idle"
                     (207, {"name": "left-f7", "status": "busy", "kind": "interactive", "entrypoint": "cli"}),
                     (208, {"name": "Проверка", "status": "waiting", "statusUpdatedAt": 1798780000123, "kind": "bg", "jobId": "ffffffff", "entrypoint": "cli"}),
                     (209, {"name": "other-h9", "status": "busy", "kind": "interactive", "entrypoint": "cli"}),
-                    (210, {"name": "sum-i1", "status": "busy", "kind": "interactive", "entrypoint": "sdk-cli"})):
+                    (210, {"name": "sum-i1", "status": "busy", "kind": "interactive", "entrypoint": "sdk-cli"}),
+                    # The tab of 208 is closed: its process (211) ended and left its record, which must not take 208 with it.
+                    (211, {"name": "gone-j2", "status": "busy", "kind": "interactive", "parkedJobId": "ffffffff"})):
     write(os.path.join(e2e_home, ".claude", "sessions", f"{pid}.json"),
           json.dumps({"pid": pid, "sessionId": f"{pid}aaaaa" + SID[8:], "cwd": os.path.join(e2e_home, "docs"), **record}))
+# An older record of a "claude -p" run that had the same pid as 206, as another account folder can hold one.
+for n in range(4):
+    stale = os.path.join(e2e_home, ".claude", "sessions", f"stale-{n}.json")
+    write(stale, json.dumps({"pid": 206, "name": "old run", "status": "busy", "kind": "interactive", "entrypoint": "sdk-cli"}))
+    os.utime(stale, (1, 1))
 codex = subprocess.Popen(["sleep", "30"], cwd=ov("ov-w"))
 # Tab 4 runs OpenCode (a pid with no process: no folder); its screen shows only a pulse frame, which is busy for
 # OpenCode only, so "screen working" proves that the pass hands each tab's tool to screen_state.
@@ -1590,8 +1597,10 @@ try:
                  '[ "$1" = agent ] && [ -n "${CMUX_FAIL:-}" ] && exit 1\nexit 0\n')
     with open(os.path.join(stub_dir, "pbcopy"), "w") as fh:
         fh.write('#!/bin/sh\ncat >"$PB_OUT"\n')
-    os.chmod(os.path.join(stub_dir, "cmux"), 0o755)
-    os.chmod(os.path.join(stub_dir, "pbcopy"), 0o755)
+    with open(os.path.join(stub_dir, "ps"), "w") as fh:  # ps eww -o command= -p <pid>
+        fh.write('#!/bin/sh\nsed -n "s/^$5 //p" "$CMUX_DIR.ps"\n')
+    for name in ("cmux", "pbcopy", "ps"):
+        os.chmod(os.path.join(stub_dir, name), 0o755)
     w_tab, l_tab, l_ws = "AAAAAAAA-0000-0000-0000-00000000000A", "AAAAAAAA-0000-0000-0000-00000000000B", "AAAAAAAA-0000-0000-0000-00000000000C"
     w_sid, l_sid, r_id = "aaaaaaaa-0000-0000-0000-00000000000a", "aaaaaaaa-0000-0000-0000-00000000000b", "aaaaaaaa-0000-0000-0000-00000000000c"
     report = f"Done: PR #7 sample\n\n{evil}\n\nNext: lead-1 reviews"
@@ -1602,7 +1611,8 @@ try:
 
     rs_tr = os.path.join(rs_home, ".claude", "projects", "p", w_sid + ".jsonl")
 
-    def rs_setup(lead_status, tail=""):
+    def rs_setup(lead_status, tail="", lead_runs=f"claude --resume CMUX_SURFACE_ID={l_tab} X=1"):
+        write(rs_cmux + ".ps", f"1 claude CMUX_SURFACE_ID={w_tab}\n" + (f"2 {lead_runs}\n" if lead_runs else ""))
         write(os.path.join(rs_home, ".claude", "sessions", "1.json"), json.dumps({"name": "wk-2", "pid": 1, "sessionId": w_sid, "status": "idle"}))
         write(os.path.join(rs_home, ".claude", "sessions", "2.json"), json.dumps({"name": "lead-1", "pid": 2, "sessionId": l_sid, "status": lead_status}))
         write(rs_tr, jl(type="user", message={"content": [{"type": "text", "text": "do the work"}]})
@@ -1648,6 +1658,13 @@ try:
     os.remove(os.path.join(rs_home, ".claude", "sessions", "2.json"))
     code, calls, copied, rec = rs_run(*ids)
     check("a lead with no Claude Code record gets nothing: copied, recorded as nolead", copied == wrapped and calls == [closed] and rec == [w_tab, "nolead", r_id])
+    # The tab is the one of the watcher's last pass. Since then another session can have started there.
+    moved = []
+    for lead_runs in (f"claude CMUX_SURFACE_ID={w_tab}", "claude X=1", f"vim CMUX_SURFACE_ID={l_tab}", ""):
+        rs_setup("idle", lead_runs=lead_runs)
+        moved.append(rs_run(*ids))
+    check("a lead that left its tab, or ended and left its record, gets nothing: copied, recorded as nolead",
+          all(copied == wrapped and calls == [closed] and rec == [w_tab, "nolead", r_id] for _code, calls, copied, rec in moved))
     rs_setup("idle")
     code, calls, copied, rec = rs_run(*ids, fail=True)
     check("a message that cmux refuses is copied and recorded as unconfirmed", calls[0] == sent(wrapped) and copied == wrapped

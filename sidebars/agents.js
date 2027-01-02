@@ -171,6 +171,7 @@ function foldAll(fold) {
 
 // One agent record per tab: cmux can keep an older live record for the same tab. The record that waits or works
 // wins, then the newest, then the first in the list. An ended record is never picked. The rows and the hive use this.
+// Newest by cmux's own time (cmuxAt): the watcher's time is one per tab, so both records have the same.
 const tabOf = (w, a) => (w.tabs ?? []).find((t) => t.id === a.panelId || (a.surfaceId && t.surfaceId === a.surfaceId));
 // A tool that runs in a tab while cmux has no live agent for it (cmux can lose its record of a session that runs): the
 // watcher names the tool ("tool codex"), so the tab gets an agent here. It is idle, or what the watcher says (lookOf);
@@ -178,7 +179,7 @@ const tabOf = (w, a) => (w.tabs ?? []).find((t) => t.id === a.panelId || (a.surf
 // is such a case too. The watcher's time also wins over the time of an agent that cmux lists: cmux can miss a pause.
 function agentsOf(w) {
   const models = sessionsOf(w);
-  const timed = (a, since) => (since ? { ...a, sinceEpoch: since, lastActivityAt: since } : a);
+  const timed = (a, since) => (since ? { ...a, sinceEpoch: since, lastActivityAt: since, cmuxAt: a.lastActivityAt } : a);
   const agents = (w.agents ?? []).map((a) => (a.status === "ended" ? a : timed(a, sessFields(models, tabOf(w, a)).since)));
   const taken = new Set(agents.filter((a) => a.status !== "ended").map((a) => tabOf(w, a)?.id));
   return [...agents, ...(w.tabs ?? []).flatMap((t) => {
@@ -188,13 +189,14 @@ function agentsOf(w) {
 }
 function onePerTab(w, agents = agentsOf(w)) {
   const best = new Map();
+  const at = (a) => a.cmuxAt ?? a.lastActivityAt ?? 0;
   for (const a of agents) {
     if (a.status === "ended") continue;
     const tab = tabOf(w, a);
     const key = tab?.id ?? a.panelId ?? a;
     const old = best.get(key)?.a;
     const better = !old || statusOf(a).rank < statusOf(old).rank
-      || (statusOf(a).rank === statusOf(old).rank && (a.lastActivityAt ?? 0) > (old.lastActivityAt ?? 0));
+      || (statusOf(a).rank === statusOf(old).rank && at(a) > at(old));
     if (better) best.set(key, { a, tab });
   }
   return [...best.values()];
@@ -615,7 +617,7 @@ const outsideRuns = computed(() => {
       const [pid, where, look, at, folder, name, ...more] = item.split("=");
       if (more.length || !/^\d{1,10}$/.test(pid ?? "") || !/^(?:needs_input|working|idle)$/.test(look ?? "") || !/^\d{1,12}$/.test(at ?? "")
         || !/^[A-Za-z0-9 .,:()\/'-]{0,12}$/.test(where ?? "") || !/^[A-Za-z0-9 .,:()\/'-]{0,24}$/.test(folder ?? "") || !/^[A-Za-z0-9 .,:()\/'-]{1,48}$/.test(name ?? "")) continue;
-      found[pid] = { key: "o:" + pid, kind: "outside", look, at: Number(at), name: "[" + name + "]", place: [where, folder].filter(Boolean).join(" · "), wsColor: "#A0A0A5" };
+      found[pid] = { key: "o:" + pid, kind: "outside", look, at: Number(at), askedAt: Number(at), name: "[" + name + "]", place: [where, folder].filter(Boolean).join(" · "), wsColor: "#A0A0A5" };
     }
   }
   return Object.values(found);
@@ -661,7 +663,7 @@ const REPORT_LINE = {
   "unsafe-hidden": () => "copied: unsafe text (hidden characters); read it before you paste it",
   "unsafe-tag": () => "copied: unsafe text (closing tag); read it before you paste it",
   "unsafe-long": () => "copied: unsafe text (over 32 KB); read it before you paste it",
-  nolead: (lead) => "copied: no Claude Code record of " + lead + "; paste it by hand",
+  nolead: (lead) => "copied: " + lead + " does not run in its tab now; paste it by hand",
   unconfirmed: () => "unconfirmed: cmux took no message; the report was copied when it could be",
 };
 // A report waits for the owner while a message to its lead can still work: not after it was sent, not when the script refused
@@ -717,8 +719,8 @@ const view = computed(() => {
   const teams = {};  // lead's tab id -> the rows that stand under the lead, filled below
   // Under a lead: one line that counts its workers, then a line for each worker that stands here. A worker that stands
   // elsewhere (NEEDS YOU, PINNED) or waits for a Start is in the count only. The lines are open while there is something
-  // to follow (a worker that works, is not done or is blocked, an end that the owner did not see, a report to send) and
-  // fold by themselves after that; a click on the line decides otherwise. The fold and the count are those of Orca's
+  // to follow (a worker that works, waits for the owner, is not done or is blocked, an end that the owner did not see, a
+  // report to send) and fold by themselves after that; a click on the line decides otherwise. The fold and the count are those of Orca's
   // nested sessions.
   const expandTeam = (r, into) => {
     const team = crew().leads[r.tabId];
@@ -729,7 +731,7 @@ const view = computed(() => {
     if (!total) return;
     const count = (word) => shown.filter((x) => x.word === word).length;
     const wait = count("needs") + team.queued, due = shown.filter((x) => x.due).length;
-    const busy = lines.some((x) => x.look === "working" || x.done || x.focused || /^(?:not done|blocked)$/.test(x.said) || x.due);
+    const busy = lines.some((x) => x.look === "working" || waits(x) || x.done || x.focused || /^(?:not done|blocked)$/.test(x.said) || x.due);
     // A search or a filter shows each match, so then the line has nothing to fold and no mark.
     const forced = Boolean(query().trim() || filter() || acctFilter()), open = forced || (openCrew()[r.tabId] ?? busy), folds = lines.length > 0 && !forced;
     into.push({
@@ -1103,10 +1105,12 @@ const view = computed(() => {
   chips.needs += starts.length;
   if (!filter() || filter() === "needs") waiting.push(...starts);
   // The sessions outside cmux belong to no workspace and no account. The needs and working chips keep those that they count.
-  const runs = acctFilter() || !scopeAll() ? [] : outsideRuns().filter((o) => matches(o.name) || matches(o.place));
+  // One that waits is a card, as a session in a tab is.
+  const runs = acctFilter() || !(scopeAll() || query().trim()) ? [] : outsideRuns().filter((o) => matches(o.name) || matches(o.place));
   chips.needs += runs.filter((o) => o.look === "needs_input").length;
   chips.working += runs.filter((o) => o.look === "working").length;
-  const outside = runs.filter((o) => !filter() || { needs: "needs_input", working: "working" }[filter()] === o.look);
+  if (!filter() || filter() === "needs") waiting.push(...runs.filter(waits));
+  const outside = runs.filter((o) => !(byState() ? waits(o) : onTop(o)) && (!filter() || (filter() === "working" && o.look === "working")));
   if (outside.length) outside.unshift({ key: "h:outside", kind: "header", needsYou: true, wsTitle: "OUTSIDE CMUX", wsColor: "#A0A0A5", count: outside.length });
   // "Needs you": every waiting session of every workspace (an ask or a step for the owner), longest wait first, above
   // the groups. A wait with no known start sorts first. The idea of one place per session, by state, is that of the
@@ -1126,11 +1130,12 @@ const view = computed(() => {
       ["ENDED", "#A0A0A5", (r) => r.look === "ended"],
     ];
     const list = [];
+    const noTab = (r) => r.kind === "start" || r.kind === "outside";  // in no workspace, so not in flat
     for (const [title, color, test] of SECTIONS) {
-      const rows = [...(title === "NEEDS YOU" ? waiting.filter((r) => r.kind === "start") : []), ...flat.filter(test).sort((x, y) => x.age - y.age)];
+      const rows = [...(title === "NEEDS YOU" ? waiting.filter(noTab) : []), ...flat.filter(test).sort((x, y) => x.age - y.age)];
       if (rows.length === 0) continue;
       list.push({ key: "h:state:" + title, kind: "header", needsYou: true, wsTitle: title, wsColor: color, count: rows.length });
-      for (const r of rows) expand(title === "NEEDS YOU" && r.kind !== "start" ? asCard(r) : r, list);
+      for (const r of rows) expand(title === "NEEDS YOU" && !noTab(r) ? asCard(r) : r, list);
     }
     const after = list.findIndex((e) => e.kind === "header" && e.key !== "h:state:NEEDS YOU");
     list.splice(after < 0 ? list.length : after, 0, ...ready);
@@ -1656,17 +1661,21 @@ function sendReport(row) {
 // with the error when it is not. SWIFT_DETERMINISTIC_HASHING: without it "cmux diff" of cmux 0.65.2 fails at random
 // with "Broken pipe" (manaflow-ai/cmux issue 40251; report-send.sh says why).
 // The cmux app makes the diff, and git then runs programs that the repo itself sets. No setting given to "cmux diff"
-// reaches the app, so the tab first checks the repo and opens it only when its own config has no key outside SAFE_KEYS (what
+// reaches the app, so the tab first checks the repo. The app diffs the repo that git finds from the folder, and that can be
+// one above it, so the folder must be the top of that repo: else the checks look at one place and the diff at another.
+// The tab opens the repo only when its own config has no key outside SAFE_KEYS (what
 // git, gh, VS Code and Git LFS write for themselves), and it has no post-index-change hook and no submodule (that has its
 // own config). A list of the keys that run a program was tried first, and reviews found a missing one each time. A partial
 // clone is out too: the diff downloads files, and that runs more programs. So is a repo that git cannot read. The tab gives
 // no name from the config, as a name can hold codes that the terminal obeys. LC_ALL=C: a name that is no UTF-8 must match too.
+// "command": an alias or a function of the login shell ("grep" as another tool) must not answer for the program.
 const SAFE_KEYS = '(branch|user|pull)[.].*|core[.](bare|filemode|hookspath|ignorecase|logallrefupdates|precomposeunicode|repositoryformatversion|sparsecheckout|sparsecheckoutcone|symlinks)|extensions[.](objectformat|refstorage|worktreeconfig)|lfs[.]repositoryformatversion|remote[.].*[.](fetch|gh-resolved|pushurl|url)|submodule[.](active|.*[.]url)';
-const OWN_PROGRAMS = '! git config --list >/dev/null 2>&1'
-  + ' || git config --show-scope --name-only --list | LC_ALL=C grep -E "^(local|worktree)" | LC_ALL=C grep -vE "^[a-z]+[[:space:]](' + SAFE_KEYS + ')$" >/dev/null'
-  + ' || [ -e "$(git rev-parse --git-path hooks/post-index-change)" ]'
-  + ' || git ls-files --stage | grep "^160000 " >/dev/null';
-const NOT_OPENED = 'cd; echo "Show Changes did not open this repo. It is a partial clone, git cannot read it, or it has a hook, a submodule or a git setting that the panel does not know as safe."';
+const OWN_PROGRAMS = '! command git config --list >/dev/null 2>&1'
+  + ' || [ "$(command git rev-parse --show-toplevel 2>/dev/null)" != "$(pwd -P)" ]'
+  + ' || command git config --show-scope --name-only --list | LC_ALL=C command grep -E "^(local|worktree)" | LC_ALL=C command grep -vE "^[a-z]+[[:space:]](' + SAFE_KEYS + ')$" >/dev/null'
+  + ' || [ -e "$(command git rev-parse --git-path hooks/post-index-change)" ]'
+  + ' || command git ls-files --stage | command grep "^160000 " >/dev/null';
+const NOT_OPENED = 'cd; echo "Show Changes did not open this repo. It is a partial clone, git cannot read it from this folder, or it has a hook, a submodule or a git setting that the panel does not know as safe."';
 function showChanges(row) {
   if (!row.repo || !ID.test(row.wsId) || !ID.test(row.tabId)) return;
   const run = "if " + OWN_PROGRAMS + "; then " + NOT_OPENED + "; else SWIFT_DETERMINISTIC_HASHING=1 cmux diff --branch --workspace " + row.wsId + " --surface " + row.tabId + ' --cwd "$PWD" --focus true && exec cmux close-surface --surface "$CMUX_SURFACE_ID" --force; fi; ';

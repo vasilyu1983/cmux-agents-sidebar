@@ -712,7 +712,13 @@ def homes(tool, usual):
     return [(usual, own)] + [(folder, name) for folder, name in listed if name != own]
 
 
-def claude_names():
+def claude_program(command):
+    """True when the program of a ps line is claude: the first word only. The Claude app keeps its claude in a folder with a space."""
+    return "claude" in command.replace("/Application Support/", "/", 1).split(" ", 1)[0]
+
+
+def claude_names(running):
+    """pid -> the values of each Claude Code session that has a record. running: the pids of the live claude programs."""
     names, newest, places = {}, {}, {}
     parked, jobs = {}, {}  # pid of a tab -> the job id of its session in the background; that job id -> the pid that runs it
     prs = open_prs()
@@ -731,6 +737,7 @@ def claude_names():
             if newest.get(session["pid"], -1) > at:
                 continue
             newest[session["pid"]] = at
+            HEADLESS.discard(session["pid"])
             if session.get("entrypoint") == "sdk-cli":
                 HEADLESS.add(session["pid"])
             entry = str(session.get("entrypoint") or "cli")
@@ -759,8 +766,9 @@ def claude_names():
                     places.setdefault((cwd, branch), {})[session["pid"]] = fields
     # A session that moved to the background has two records: the one of its tab keeps the values from before the move.
     # The tab gets the live record. cmux does not report such a session, so its part names the tool and the state.
+    # A closed tab can leave its record: it must not take the session, which then would be in no list.
     for pid, job in parked.items():
-        if job in jobs:
+        if pid in running and job in jobs:
             names[pid] = names.pop(jobs.pop(job))
             _name, waits, _stalled, fields, status, since, _sid = names[pid]
             fields += ["tool claude"] + ([f"state {status}"] if status else []) + ([f"{'asked' if waits else 'since'} {int(since / 1000)}"] if since else [])
@@ -1779,13 +1787,13 @@ def reports_read(now):
     return found
 
 
-def report_text(worker_sid, lead_sid):
+def report_text(worker_sid, lead_sid, lead_tab):
     """For report-send.sh, at the click: "<mode> <reply id>", a line end, then the worker's last reply wrapped as a
-    <worker_report>. mode: "send" when the lead has a Claude Code record, in any state; "nolead" (no record): copy
-    instead; "unsafe-hidden", "unsafe-tag" or "unsafe-long": copy, never send (hidden characters, a closing tag, over
+    <worker_report>. mode: "send" when the lead's session runs in lead_tab now, in any state; "nolead" when it does not
+    (it ended, or another session runs there; a record can outlive its process): copy instead; "unsafe-hidden", "unsafe-tag" or "unsafe-long": copy, never send (hidden characters, a closing tag, over
     MESSAGE_BYTES with the wrapper). None when the last reply of the worker is not a report, or a request came after it. Read from the transcript now; nothing is stored."""
     read_accounts()
-    path, name, lead_status = "", "", ""
+    path, name, lead_there = "", "", False
     for home, _account in homes("claude", "~/.claude"):
         path = path or next(iter(glob.glob(os.path.join(home, "projects", "*", f"{worker_sid}.jsonl"))), "")
         for record_path in glob.glob(os.path.join(home, "sessions", "*.json")):
@@ -1796,8 +1804,10 @@ def report_text(worker_sid, lead_sid):
                 continue
             if session.get("sessionId") == worker_sid:
                 name = str(session.get("name") or "")
-            elif session.get("sessionId") == lead_sid:
-                lead_status = str(session.get("status") or "")
+            elif session.get("sessionId") == lead_sid and isinstance(session.get("pid"), int):
+                command = run(["ps", "eww", "-o", "command=", "-p", str(session["pid"])]).stdout.rstrip("\n")
+                tab = SURFACE_ENV.search(command)
+                lead_there = lead_there or bool(tab and tab.group(1).upper() == lead_tab.upper() and claude_program(command))
     if not path:
         return None
     with open(path, "rb") as fh:
@@ -1826,7 +1836,7 @@ def report_text(worker_sid, lead_sid):
     unsafe = ("unsafe-hidden" if hidden_chars(text)
               else "unsafe-tag" if "</worker_report" in re.sub(r"[^a-z_</]", "", unicodedata.normalize("NFKC", text).casefold())
               else "unsafe-long" if len(wrapped.encode()) > MESSAGE_BYTES else "")
-    return f"{unsafe or ('send' if lead_status else 'nolead')} {reply_id}\n{wrapped}"
+    return f"{unsafe or ('send' if lead_there else 'nolead')} {reply_id}\n{wrapped}"
 
 
 def hidden_chars(text):
@@ -3246,11 +3256,11 @@ def set_needs_you(rows):
 
 
 def main():
-    # "--report <worker session id> <lead session id>": the report for report-send.sh, read at the click.
+    # "--report <worker session id> <lead session id> <lead tab id>": the report for report-send.sh, read at the click.
     if sys.argv[1:2] == ["--report"]:
         ids = sys.argv[2:]
-        if len(ids) != 2 or not all(re.fullmatch(r"[0-9a-f-]{36}", sid) for sid in ids):
-            sys.exit("label-tabs: --report takes two session ids")
+        if len(ids) != 3 or not all(re.fullmatch(r"[0-9a-f-]{36}", sid) for sid in ids[:2]) or not re.fullmatch(r"[0-9A-Fa-f-]{36}", ids[2]):
+            sys.exit("label-tabs: --report takes two session ids and a tab id")
         text = report_text(*ids)
         if text is None:
             sys.exit("label-tabs: the worker's last reply is not a report")
@@ -3266,7 +3276,11 @@ def main():
     DIRTY.clear()
     DIRTY_TIMEOUTS[0] = 0
     read_accounts()
-    names = claude_names()
+    processes = run(["ps", "eww", "-ax", "-o", "pid=,tty=,command="]).stdout.splitlines()
+    # The live claude programs; a pid leaves the set below when it has a tab in cmux.
+    no_tab = {int(pid) for pid, _tty, command in (line.split(None, 2) for line in processes if len(line.split(None, 2)) == 3)
+              if pid.isdigit() and claude_program(command)}
+    names = claude_names(frozenset(no_tab))
     live = []  # (surface id, name, waits, stalled, fields, hive status, status time) per Claude Code session in a tab
     labels = {}  # surface id -> label
     waiting = {}  # workspace ref -> ["api-3f permission prompt", ...]
@@ -3279,16 +3293,12 @@ def main():
     tab_profiles = {}  # surface id -> the start profile of the tool in that tab ("sandbox")
     tool_tabs = {}  # surface id -> (tool, pid) of the first process of an OVERLAP_TOOLS tool in that tab
     aacc_waits = {}  # AACC lead card id -> surface id of the tab where its wait command runs
-    no_tab = set()  # pids of the live claude programs with no tab in cmux
     part_fields = {}  # pid (Claude Code) or surface id (Antigravity) -> the fields of its part, which overlaps extend
     reports = reports_read(time.time())
-    for line in run(["ps", "eww", "-ax", "-o", "pid=,tty=,command="]).stdout.splitlines():
+    for line in processes:
         board_runs = board_runs or "cmux/scripts/dock-open-prs.sh" in line
         surface = SURFACE_ENV.search(line)
         parts = line.split(None, 2)
-        # The program only, as the first word: the Claude app keeps its claude in a folder with a space.
-        if len(parts) == 3 and parts[0].isdigit() and "claude" in parts[2].replace("/Application Support/", "/", 1).split(" ", 1)[0]:
-            no_tab.add(int(parts[0]))
         if not surface or len(parts) < 3 or not parts[0].isdigit():
             continue
         key, pid, command = surface.group(1).upper(), int(parts[0]), parts[2]

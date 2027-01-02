@@ -1841,13 +1841,27 @@ check("a worker's report counts in its lead's line, and Send report runs only re
   mustContain(textOf(), "copied: unsafe text (hidden characters)");
   crewData("report nolead");
   must(texts().includes("no lead"), "a report with no lead record: " + texts().join(" | "));
-  mustContain(textOf(), "copied: no Claude Code record of lead-1");
+  mustContain(textOf(), "copied: lead-1 does not run in its tab now");
   crewData("report ready", "lead-1: sonnet");
   must(texts().includes("Write the report") && send().length === 0, "a lead with no session id got a Send item");
   crewData("report ready", undefined, [tab(3, "[lead-1] other", { id: W(3) })]);
   must(texts().includes("Write the report") && send().length === 0, "a lead name on two tabs got a Send item, or lost its worker");
   crewData("");
   must(texts().includes("Write the report") && send().length === 0, "a worker with no report got a Send item");
+  ctx.__setData("workspaces", JSON.stringify(workspaces));
+});
+
+// An old wait is no card, so the worker stands under its lead. A folded line there would leave it in no place at all.
+check("a worker that has waited for more than a day keeps its line under an idle lead", () => {
+  const W = (n) => "99999999-0000-0000-0000-00000000000" + n;
+  ctx.__setData("workspaces", JSON.stringify([{
+    id: "99999999-0000-0000-0000-0000000000AA", title: "crew", directory: "/work/crew", color: "#336699", selected: true, unread: 0, prs: [],
+    description: ["/work/crew", "@home: " + HOME, "@crew: " + W(8) + "=" + W(7) + "=Write the report", "lead-1: sonnet", "wk-2: sonnet"].join(" | "),
+    tabs: [tab(1, "[lead-1] t", { id: W(7) }), tab(2, "[wk-2] t", { id: W(8) })],
+    agents: [agent("lead-1", W(7), "idle", "claude"), { ...agent("wk-2", W(8), "needs_input", "claude"), lastActivityAt: EPOCH - DAY - 3600, sinceEpoch: EPOCH - DAY - 3600 }],
+  }]));
+  const shown = (t) => withText((x) => x === t).length;
+  must(shown("1 older than a day") === 1 && shown("1 needs you") === 1 && shown("Write the report") === 1, "the worker has no line: " + textOf());
   ctx.__setData("workspaces", JSON.stringify(workspaces));
 });
 
@@ -1901,6 +1915,8 @@ check("Show Changes runs one fixed command in the session's repo, and a session 
       // A diff in a partial clone downloads files, and the download runs more programs of the repo (uploadpack, sshCommand).
       repo("partial", set("remote.origin.promisor", "true")), repo("partial-extension", set("extensions.partialClone", "origin")), repo("hook", (dir) => hook(dir, ".git/hooks")),
       repo("hooks-path", (dir) => { set("core.hooksPath", ".husky")(dir); hook(dir, ".husky"); }), repo("submodule", (dir) => git(dir, "submodule", "--quiet", "add", plain, "sub")),
+      // The check must look at the repo that cmux takes: an empty ".git" in a folder of a repo is no repo, so git goes up.
+      path.join(repo("folder-in-repo", (dir) => { git(dir, "submodule", "--quiet", "add", plain, "sub"); git(dir, "config", "--unset", "submodule.sub.active"); fs.mkdirSync(path.join(dir, "in", ".git"), { recursive: true }); }), "in"),
       repo("submodule-not-listed", (dir) => git(dir, "update-index", "--add", "--cacheinfo", "160000," + "1".repeat(40) + ",sub")),
       repo("config-hook", set("hook.x.command", prog)), repo("lfs-extension", set("lfs.extension.x.clean", prog)), repo("diff-submodule", set("diff.submodule", "diff")),
       repo("include", set("include.path", "/nowhere")), repo("looks-usual", set("remote.a.url.uploadpack", prog)), repo("unreadable", (dir) => { fs.rmSync(path.join(dir, ".git"), { recursive: true }); fs.writeFileSync(path.join(dir, ".git"), "gitdir: /nowhere\n"); })];
@@ -1912,6 +1928,9 @@ check("Show Changes runs one fixed command in the session's repo, and a session 
     };
     must(open.every((dir) => !stops(dir)), "an ordinary repo is refused: " + open.filter(stops).map((d) => path.basename(d)));
     must(refused.every(stops), "opened, though a program of the repo would run: " + refused.filter((d) => !stops(d)).map((d) => path.basename(d)));
+    // The login shell can have its own "git" and "grep" (an alias, a function) that answer otherwise.
+    const own = spawnSync("sh", ["-c", "git() { :; }; grep() { return 1; }; " + guard], { cwd: refused[0], env });
+    must(own.status === 0, "a grep of the login shell opens a repo that sets a program");
   } finally {
     fs.rmSync(box, { recursive: true, force: true });
   }
@@ -2121,6 +2140,18 @@ check("a chain of leads, a circle or a malformed link never hides a session", ()
   }
   ctx.__setData("workspaces", JSON.stringify(workspaces));
 });
+// The watcher's time is that of the tab, so it says nothing about which of two records of the tab is the newer one.
+check("with the watcher's time on a tab, the newest of its two cmux records still wins", () => {
+  const W = (n) => "99999999-0000-0000-0000-00000000000" + n;
+  ctx.__setData("workspaces", JSON.stringify([{
+    id: "99999999-0000-0000-0000-0000000000AA", title: "two", directory: "/work/two", color: "#336699", selected: true, unread: 0, prs: [],
+    description: ["/work/two", "@home: " + HOME, W(1) + ": tool opencode · since " + (EPOCH - 60)].join(" | "),
+    tabs: [tab(1, "two records", { id: W(1) })],
+    agents: [{ ...agent("old", W(1), "idle", "claude"), lastActivityAt: EPOCH - 9000 }, { ...agent("new", W(1), "idle", "opencode"), lastActivityAt: EPOCH - 90 }],
+  }]));
+  must(withText((t) => t === "Send /context").length === 0, "the row is that of the old claude record: it offers a command that opencode does not have");
+  ctx.__setData("workspaces", JSON.stringify(workspaces));
+});
 // A Claude Code session in VS Code, in another terminal or in the background has no cmux tab, so cmux does not know it.
 check("a session that runs outside cmux has a row and is in the head counts; a tap does nothing, as the panel cannot open it", () => {
   const item = (pid, where, look, name, folder = "docs") => [pid, where, look, EPOCH - 300, folder, name].join("=");
@@ -2136,15 +2167,25 @@ check("a session that runs outside cmux has a row and is in the head counts; a t
   const row = parentOf(parentOf(withText((t) => t === "[tokens report]")[0].id).id);
   must(subtree(row).some((n) => n.props.text === "5m") && subtree(row).some((n) => /cannot open it/.test(n.props.help ?? "")), "the row does not say since when, or that the panel cannot open it");
   must(!tapTarget(withText((t) => t === "[tokens report]")[0]), "a tap on the row does something");
+  // The one that waits is a card, as a session in a tab is; a wait of more than a day goes back to the block.
+  const block = (name) => { const texts = withText(() => true).map((n) => n.props.text); return texts.slice(0, texts.indexOf("[" + name + "]")).filter((t) => ["NEEDS YOU", "OUTSIDE CMUX"].includes(t)).pop(); };
+  must(block("far-g8") === "NEEDS YOU" && block("tokens report") === "OUTSIDE CMUX", "a session outside cmux that waits is no card: " + block("far-g8"));
+  outside(item(206, "VS Code", "idle", "tokens report"), item(208, "background", "needs_input", "far-g8", "").replace(String(EPOCH - 300), String(EPOCH - 90000)));
+  must(shown("1 older than a day") === 1 && shown("[far-g8]") === 1 && block("far-g8") === "OUTSIDE CMUX", "an old wait outside cmux is a card, or is gone: " + block("far-g8"));
+  outside(item(206, "VS Code", "idle", "tokens report"), item(208, "background", "needs_input", "far-g8", ""));
   // A chip keeps the rows that it counts; "Here" and the view by state.
   tap(withText((t) => t === "2 need you")[0]);
   must(shown("[far-g8]") === 1 && shown("[tokens report]") === 0, "the needs filter");
   tap(withText((t) => t === "2 need you")[0]);
   tap(tapTarget(withText((t) => t === "Here")[0]));
   must(shown("OUTSIDE CMUX") === 0, "Here shows a session of no workspace");
+  search("vs code");
+  must(shown("[tokens report]") === 1, "a search with Here on does not find a session outside cmux");
+  search("");
   tap(tapTarget(withText((t) => t === "Here")[0]));
   tap(withText((t) => t === "By state")[0]);
   must(shown("OUTSIDE CMUX") === 1 && shown("[tokens report]") === 1, "the view by state leaves them out");
+  must(shown("[far-g8]") === 1 && block("far-g8") === "NEEDS YOU", "the view by state has the one that waits in another section: " + block("far-g8"));
   tap(withText((t) => t === "Sessions")[0]);
   search("vs code");
   must(shown("[tokens report]") === 1 && shown("[far-g8]") === 0, "a search by place");
