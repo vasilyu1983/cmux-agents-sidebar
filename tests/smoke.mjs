@@ -13,7 +13,9 @@
 // sidebars/agents.js (used to check that a broken panel fails the test).
 // Not covered: pixel layout, fonts and colours as drawn, the Swift host, real cmux data.
 
+import { execFileSync, spawnSync } from "node:child_process";
 import fs from "node:fs";
+import os from "node:os";
 import path from "node:path";
 import vm from "node:vm";
 import { fileURLToPath } from "node:url";
@@ -44,7 +46,7 @@ const HOME = ["", "Users", "demo"].join("/"); // built from parts: the panel onl
 const T = (n) => "AAAAAAAA-0000-0000-0000-00000000000" + n; // tab ids: 36 characters, as cmux reports them
 const apiDescription = [
   "api",
-  "lead-1: opus · acct work · ctx 83% · $1.20 · waits permission · next you push the branch · comp 3 · ahead 2 · dup"
+  "lead-1: opus · acct work · ctx 83% · $1.20 · waits permission · next you push the branch · comp 12 · ahead 2 · dup"
     + " · prompt fix the login test · screen asks",
   "worker-2: sonnet · cold 5m · next the lead merges · sub 2/7: Review diff; Lint",
   "old-5: sonnet · ctx 12% · tok 420000 · title Release notes",
@@ -154,6 +156,12 @@ const cmuxCalls = () => actions.filter((a) => a.kind === "cmux");
 const helpText = () => reachable().map((n) => (typeof n.props.help === "string" ? n.props.help : "")).filter(Boolean).join("\n");
 const META = "#B4B4BA";
 const ORANGE = "#FF9F0A";
+const subtree = (n) => { const out = []; const walk = (id) => { const x = node(id); if (!x) return; out.push(x); x.children.forEach(walk); }; if (n) walk(n.id); return out; };
+// The card of a session row (the first one, for a name that an earlier run shows too) and the texts in it.
+const cardOf = (name) => withText((t) => t === "[" + name + "]").map(tapTarget).find((n) => n && n.props.cornerRadius === 10);
+const rowText = (name) => subtree(cardOf(name)).map((n) => n.props.text).filter((t) => typeof t === "string");
+// The lines of a row: title, then pills with model, context and cost. A NEEDS YOU card has the need line between them.
+const linesOf = (row) => node(row.children[1]).children.map(node);
 
 // ---------------------------------------------------------------- tiny harness
 let failed = 0;
@@ -229,10 +237,11 @@ check("a row shows 2 pills by priority, then a +N pill that names the rest; a lo
   // The pills are cut to 10 characters, so a row needs little width for them.
   // The lane folder is not an exception, so it has no pill: it is in the detail lines.
   const more = withText((t) => t === "+4");
-  // lead-1 waits, so it shows twice: in the top block and in its workspace. Both rows have the same form.
-  must(more.length === 2, "expected a \"+4\" pill on both rows of lead-1, got " + more.length);
-  must(more[0].props.help === "↑2 · dup · ⟳3 · work", "help of +4 is " + JSON.stringify(more[0].props.help));
-  for (const t of ["83%", "→ you"]) must(withText((x) => x === t).length > 0, "pill " + t + " not shown");
+  // lead-1 waits, so it is a card outside its workspace: the first pill names the workspace.
+  must(more.length === 1, "expected one \"+4\" pill, on the card of lead-1, got " + more.length);
+  must(more[0].props.help === "↑2 · dup · ⟳12 · work", "help of +4 is " + JSON.stringify(more[0].props.help));
+  const shown = subtree(cardOf("lead-1")).filter((n) => n.props.cornerRadius === 4 && n.props.text).map((n) => n.props.text);
+  must(JSON.stringify(shown) === JSON.stringify(["api", "83%", "+4"]), "the card pills are " + JSON.stringify(shown));
   const pills = reachable().filter((n) => n.props.cornerRadius === 4 && typeof n.props.text === "string");
   must(pills.length > 0 && pills.every((n) => n.props.text.length <= 10), "a pill is longer than 10 characters: " + pills.map((n) => n.props.text).filter((t) => t.length > 10).join(", "));
 });
@@ -250,27 +259,30 @@ check("an earlier ended run in a tab does not take the data or the focus of the 
   // Tab 1 hosts lead-1 (live, focused, $1.20, 83%) and an ended run. Only the live one may show that data.
   // Two earlier runs ended in that tab: they share one row, which gives their count.
   must(withText((t) => t === "2 earlier runs in this tab").length === 1, "the earlier runs of a tab do not share one row with their count");
-  must(withText((t) => t === "$1.20").length === 2, "the cost of lead-1 shows on its earlier run too");
-  must(withText((t) => t === "83%").length === 2, "the context pill of lead-1 shows on its earlier run too");
-  must(withText((t) => t === "→ you").length === 2, "the your-turn pill of lead-1 shows on its earlier run too");
+  must(withText((t) => t === "$1.20").length === 1, "the cost of lead-1 shows on its earlier run too");
+  must(withText((t) => t === "83%").length === 1, "the context pill of lead-1 shows on its earlier run too");
+  must(withText((t) => t === "asked").length === 1, "the ask of lead-1 shows on its earlier run too");
 });
-check("a waiting session shows in the top block and in its workspace, in the same two-line form", () => {
-  // A third row with this name is the earlier run in the same tab; the Ended toggle is on.
-  must(withText((t) => t === "[lead-1]").length === 3, "lead-1 is not shown twice, plus its earlier run");
-  // The second line: the state word, then why it waits, in orange.
-  const why = withText((t) => t === "asked · permission");
-  must(why.length === 2 && why.every((n) => n.props.color === ORANGE && n.props.font === 11), "no orange \"asked · permission\" on both rows");
+check("a waiting session has one place, the top block, and its workspace band says how many stand above", () => {
+  // The second row with this name is the earlier run in the same tab; the Ended toggle is on.
+  must(withText((t) => t === "[lead-1]").length === 2, "lead-1 does not show once, plus its earlier run");
+  must(withText((t) => t === "4 · 1 above").length === 1, "the api band does not say that one of its 4 sessions stands above");
+  const tag = withText((t) => t === "asked");
+  must(tag.length === 1 && tag[0].props.color === ORANGE && tag[0].props.font === 11, "no orange \"asked\" on the card");
   must(reachable().some((n) => n.props.borderColor === "#FF9F0A73"), "no orange border on the waiting card");
 });
-// The copy in the NEEDS YOU block is a card: a third line says how long it waited and the owner's step, so the
-// wait is seen without the details; the row in its workspace stays two lines.
+// A session in NEEDS YOU is a card: a line between the two others says why it waits and where to answer, and the time
+// column says for how long, so both are seen without the details.
 check("a NEEDS YOU card shows the wait and the step; from 10 minutes it says no auto-approve", () => {
-  const line = () => withText((t) => t.startsWith("waiting "));
-  must(line().length === 1 && line()[0].props.text === "waiting 5m · allow or deny in its tab", "no card line: " + line().map((n) => n.props.text).join(" | "));
-  must(line()[0].props.color === META && line()[0].props.help === "waiting 5m · allow or deny in its tab", "the card line is not quiet or has no full text on hover");
+  const line = () => withText((t) => t.includes(" in its tab"));
+  const why = "permission · allow or deny in its tab";
+  const waited = (t) => subtree(cardOf("lead-1")).filter((n) => n.props.text === t && n.props.color === ORANGE).length === 1;
+  must(line().length === 1 && line()[0].props.text === why, "no card line: " + line().map((n) => n.props.text).join(" | "));
+  must(line()[0].props.color === "#D1D1D6" && line()[0].props.help === why && line()[0].props.lineLimit === 2, "the card line is orange too soon, has one line or has no full text on hover");
+  must(waited("5m"), "the time column of the card does not say 5m in orange");
   must(!textOf().includes("no auto-approve"), "the cue shows before 10 minutes");
   ctx.__setData("clock", JSON.stringify({ epoch: EPOCH + 300 }));
-  must(line().length === 1 && line()[0].props.text === "waiting 10m · no auto-approve · allow or deny in its tab" && line()[0].props.color === ORANGE, "no orange cue at 10 minutes");
+  must(line().length === 1 && line()[0].props.text === why + " · no auto-approve" && line()[0].props.color === ORANGE && waited("10m"), "no orange cue at 10 minutes");
   ctx.__setData("clock", JSON.stringify({ epoch: EPOCH }));
   // The NEEDS YOU section of the view by state shows the same card.
   tap(withText((t) => t === "By state")[0]);
@@ -295,9 +307,10 @@ check("workspace bands take the workspace colour; the selected one is stronger",
   // The band name takes the workspace colour, and a bright colour stays as it is.
   must(withText((t) => t === "api").some((n) => n.props.color === "#9fadba" && n.props.weight === "bold"), "the api band name is not in its colour");
   // The count stands first and the cost last, so "4 team Opus" cannot read as a model "Opus 4".
+  const count = "4 · 1 above";
   const costNode = withText((t) => t === "$1")[0];
   const bandTexts = costNode ? parentOf(costNode.id).children.map(node).filter((m) => m && m.props.text).map((m) => m.props.text) : [];
-  must(bandTexts.indexOf("4") >= 0 && bandTexts.indexOf("4") < bandTexts.indexOf("$1"), "the api band does not show its count 4 before its cost $1: " + bandTexts.join(" | "));
+  must(bandTexts.indexOf(count) >= 0 && bandTexts.indexOf(count) < bandTexts.indexOf("$1"), "the api band does not show its count 4 before its cost $1: " + bandTexts.join(" | "));
   must(reachable().some((n) => n.props.size === 6 && n.props.fill === "#BF5AF2"), "no unread dot on the api band");
   must(!reachable().some((n) => n.props.size === 5), "session dots show on an open band");
   must(reachable().some((n) => n.props.fill === "#7f7f7f40" && n.props.height === 1), "no hairline on the NEEDS YOU section");
@@ -351,25 +364,15 @@ check("a row shows no token count: it is in the detail lines, so the next step h
   must(figures.length === 0, "a token figure shows on a row: " + JSON.stringify(figures));
   must(withText((t) => t === "12%").length >= 1 && withText((t) => t === "37%").length >= 1, "a context share left the rows");
 });
-check("a row whose next step is the reader's has an orange dot, and no orange fill: it asks, it is not blocked", () => {
-  const subtree = (n) => { const out = []; const walk = (id) => { const x = node(id); if (!x) return; out.push(x); x.children.forEach(walk); }; walk(n.id); return out; };
-  // Pill, chip and dot say the same thing in one colour; the fill stays for a session that waits on a prompt.
-  const card = reachable().filter((n) => n.props.cornerRadius === 10).find((n) => subtree(n).some((x) => x.props.text === "\u2192 you"));
-  must(card, "no row with a your-turn pill in the list");
-  must(card.props.background !== "#FF9F0A26", "a your-turn row has the fill of a blocked session");
-  const marks = subtree(card).filter((n) => n.props.size === 7);
-  must(marks.length === 1 && marks[0].props.fill === "#FF9F0A", "the dot of a your-turn row is not orange: " + JSON.stringify(marks.map((n) => n.props.fill)));
-});
 check("the two parts of a title sit directly in the row and rank above the gap", () => {
   const name = withText((t) => t === "[lead-1]")[0];
   must(name && name.props.layoutPriority === 3, "the name has no priority over the gap");
 });
-check("render shows the waiting reason, context share and your-turn mark", () => {
-  mustContain(rendered, "permission");
+check("render shows the waiting reason and the context share", () => {
+  mustContain(rendered, "permission · allow or deny in its tab");
   mustContain(rendered, "83%");
-  mustContain(rendered, "→ you");
 });
-check("every session row has the same two lines, whatever its state", () => {
+check("every session row has the same two lines, whatever its state; a card has one more, between them", () => {
   // A row must not change its height when its state changes, or the list jumps under the pointer.
   const rows = reachable().filter((n) => n.props.cornerRadius === 10 && n.props.borderWidth === 1);
   must(rows.length >= 6 && rows.every((n) => {
@@ -378,12 +381,14 @@ check("every session row has the same two lines, whatever its state", () => {
     const line = node(gutter.children[0]);
     return gutter.props.width === 13 && line.props.minHeight === 42 && line.props.opacity === 0.35 && text.props.paddingVertical === 4;
   }), "a session row has another form");
-  const seconds = rows.map((n) => node(node(n.children[1]).children[1])).filter((n) => n.props.minHeight === 16 && !n.props.paddingLeading);
+  const seconds = rows.map((n) => linesOf(n).at(-1)).filter((n) => n.props.minHeight === 16 && !n.props.paddingLeading);
   must(seconds.length === rows.length, "second lines: " + seconds.length + " for " + rows.length + " rows");
+  const cards = rows.filter((n) => linesOf(n).length === 3);
+  must(cards.length === 1 && cards[0].id === cardOf("lead-1").id && rows.every((n) => linesOf(n).length <= 3), "a row other than the one card has a third line");
 });
 check("render shows the cold-cache mark of the idle session", () => mustContain(rendered, "❄5m"));
 check("render shows the account of a session and of a tab named in @accts", () => {
-  mustContain(helpText(), "⟳3 · work");  // lead-1: the account pill is behind its "+N" pill
+  mustContain(helpText(), "⟳12 · work");  // lead-1: the account pill is behind its "+N" pill
   must(withText((t) => t === "personal").some((n) => n.props.cornerRadius === 4), "no account pill \"personal\" on a row");
   // helper-6 is a one-line row with no tool pill: its @accts account shows in the account chip count.
   // A chip holds its label and its count as two texts.
@@ -434,7 +439,7 @@ check("the panel head, control row, chips and search field have their new form",
   must(withText((t) => t === "!" || t === "▶").length === 0, "the needs or working chip is still in the chip row");
   const done = withText((t) => t === "✓")[0];
   const c = parentOf(done.id);
-  must(c.props.paddingHorizontal === 10 && c.props.cornerRadius === 12 && c.props.background === "#FFFFFF0F" && c.props.hoverBackground === "#FFFFFF1A", "the ✓ chip is not a capsule chip");
+  must(c.props.paddingHorizontal === 9 && c.props.cornerRadius === 12 && c.props.background === "#FFFFFF0F" && c.props.hoverBackground === "#FFFFFF1A", "the ✓ chip is not a capsule chip");
   must(c.props.help === "finished, not seen", "the ✓ chip does not name its filter on hover");
   must(c.children.map(node).some((n) => n.props.text === "1" && n.props.monospaced === true && n.props.color === META), "the ✓ chip has no META count");
   // The saved view has ended rows on, so the Reset chip shows.
@@ -501,7 +506,7 @@ check("the Show details menu item opens the detail lines of its row", () => {
   must(!textOf().includes("duplicate"), "lead-1 details already open");
   tap(item());
   mustContain(textOf(), "duplicate");
-  // lead-1 compacted 3 times: its ⟳3 pill has the count, so the problem line gives only the advice.
+  // lead-1 compacted 12 times: its ⟳12 pill has the count, so the problem line gives only the advice.
   mustContain(textOf(), "compacted often: start a fresh session");
   must(item().props.text === "Hide Details", "the item did not change to Hide details");
   const open = withText((t) => t === "⌄");
@@ -556,13 +561,14 @@ check("the sub badge opens the subagent rows, from cmux data and from the descri
 });
 check("no chip row is wider than a 300 pt sidebar, by the estimate of the panel; the Limits grouping has the fainter fill", () => {
   // cmux does not wrap a row: the panel packs the chips into rows of 280 pt at most, by 6.7 pt a character.
+  // A chip has 9 pt at each side, and 4 pt to the next one.
   const chips = reachable().filter((n) => n.props.cornerRadius === 12);
   must(chips.length >= 3, "fewer than 3 chips in the fixture");
   const rows = new Map();
   for (const c of chips) {
     const texts = (c.children ?? []).map(node).filter((n) => typeof n.props.text === "string").map((n) => n.props.text);
     const label = typeof c.props.text === "string" ? [c.props.text] : texts;
-    const w = 24 + 6.7 * label[0].length + (label[1] ? 4 + 6.1 * label[1].length : 0);
+    const w = 2 * c.props.paddingHorizontal + 4 + 6.7 * label[0].length + (label[1] ? 4 + 6.1 * label[1].length : 0);
     const row = parentOf(c.id).id;
     rows.set(row, (rows.get(row) ?? 0) + w);
   }
@@ -584,11 +590,8 @@ check("the state button groups the rows into sections by state, and a second cli
   tap(withText((t) => t === "Sessions")[0]);
   must(!textOf().includes("RUNNING"), "the sections stayed after the click on Sessions");
 });
-check("a row carries its marks as pills: account, your-turn mark and compaction count", () => {
-  const all = textOf();
-  mustContain(helpText(), "⟳3 · work");  // past the second pill: named by "+N"
-  mustContain(all, "→ you");
-  mustContain(helpText(), "⟳3");
+check("a row carries its marks as pills: account and compaction count", () => {
+  mustContain(helpText(), "⟳12 · work");  // past the second pill: named by "+N"
 });
 check("the menus hold no item that does nothing or repeats a click", () => {
   // A click on a row goes to the session; a session with no PR has no PR item; fold-all lives beside the search.
@@ -887,10 +890,6 @@ const newData = (focus, seen) => [{
   agents: NAMES.map((n, i) => agent(n, N(i + 1), n === "h-seen" ? seen : STATES[n], "claude")),
   prs: [],
 }];
-const subtree = (n) => { const out = []; const walk = (id) => { const x = node(id); if (!x) return; out.push(x); x.children.forEach(walk); }; if (n) walk(n.id); return out; };
-// The card of a session row (the first one, for a row that also shows in NEEDS YOU) and the texts in it.
-const cardOf = (name) => withText((t) => t === "[" + name + "]").map(tapTarget).find((n) => n && n.props.cornerRadius === 10);
-const rowText = (name) => subtree(cardOf(name)).map((n) => n.props.text).filter((t) => typeof t === "string");
 const lastAt = (name) => reachable().map((n) => n.props.text).lastIndexOf("[" + name + "]");
 const YELLOW = "#FFD60A";
 
@@ -919,7 +918,7 @@ check("a session on its agents is not in NEEDS YOU and shows \"agents running\";
   must(withText((t) => t === "[h-agents]").length === 1, "h-agents shows in the NEEDS YOU block");
   must(rowText("h-agents").some((t) => t === "agents running"), "h-agents does not show \"agents running\": " + rowText("h-agents").join(" | "));
   must(cardOf("h-agents").props.background !== "#FF9F0A26", "h-agents has the orange fill of an ask");
-  must(withText((t) => t === "[h-ask]").length === 2 && rowText("h-ask").includes("asked · permission prompt"), "the permission ask with a running subagent left NEEDS YOU");
+  must(withText((t) => t === "[h-ask]").length === 1 && rowText("h-ask").includes("asked") && rowText("h-ask").includes("permission prompt · allow or deny in its tab"), "the permission ask with a running subagent left NEEDS YOU");
   must(withText((t) => t === "1 need you").length === 1 && withText((t) => t === "2 need you").length === 0, "the head count still counts h-agents");
   const head = withText((t) => t === "NEEDS YOU")[0];
   must(head && parentOf(head.id).children.map(node).some((n) => n?.props.text === "1"), "the NEEDS YOU block does not count 1");
@@ -951,13 +950,13 @@ check("the detail lines name each health field in full; a bad value adds no line
 });
 check("rows keep their height and their columns with and without the new fields", () => {
   const rows = reachable().filter((n) => n.props.cornerRadius === 10 && n.props.borderWidth === 1);
-  must(rows.length === 9 && rows.every((n) => {
+  must(rows.length === 8 && rows.every((n) => {
     // The left column is 13 pt wide: the group line (42 pt at least) with the status dot on it. Then the text.
     const [gutter, text] = n.children.map(node);
     const line = node(gutter.children[0]);
     return gutter.props.width === 13 && line.props.minHeight === 42 && line.props.opacity === 0.35 && text.props.paddingVertical === 4;
   }), "a session row has another form");
-  const seconds = rows.map((n) => node(node(n.children[1]).children[1])).filter((n) => n.props.minHeight === 16 && !n.props.paddingLeading);
+  const seconds = rows.map((n) => linesOf(n).at(-1)).filter((n) => n.props.minHeight === 16 && !n.props.paddingLeading);
   must(seconds.length === rows.length, "second lines: " + seconds.length + " for " + rows.length + " rows");
   const widths = (w) => reachable().filter((n) => n.props.width === w).length;
   must(widths(27) === rows.length && widths(49) === rows.length, "the context and cost columns are not on every row");
@@ -994,20 +993,20 @@ const kidsData = (nowaitReason) => [{
 }];
 check("an ask with no wait reason yet, or a menu on the screen, counts even while a subagent runs", () => {
   ctx.__setData("workspaces", JSON.stringify(kidsData(false)));
-  must(withText((t) => t === "[k-nowait]").length === 2 && withText((t) => t === "[k-screen]").length === 2, "an ask with a running subagent left NEEDS YOU");
+  for (const n of ["k-nowait", "k-screen"]) must(withText((t) => t === "[" + n + "]").length === 1 && linesOf(cardOf(n)).length === 3 && rowText(n).includes("asked"), n + ", an ask with a running subagent, left NEEDS YOU");
   must(withText((t) => t === "2 need you").length === 1, "the head count does not count both asks");
   must(rowText("k-idle").includes("agents running"), "the idle session with a running subagent does not show \"agents running\": " + rowText("k-idle").join(" | "));
 });
 // Every NEEDS YOU card says why and since when; what the panel does not know yet, it says it does not know.
 check("a NEEDS YOU card with no wait reason or no start time says so", () => {
-  const cards = () => withText((t) => / in its tab$/.test(t)).map((n) => n.props.text);
+  const cards = () => withText((t) => / in its tab/.test(t)).map((n) => n.props.text);
   ctx.__setData("workspaces", JSON.stringify(kidsData(false)));
-  must(cards().includes("waiting 5m · reason not read yet · answer in its tab") && cards().includes("waiting 5m · answer in its tab"),
+  must(cards().includes("reason not read yet · answer in its tab") && cards().includes("input · answer in its tab"),
     "no reason fallback on the ask without a reason, or one on the ask with a reason: " + cards().join(" | "));
   const timeless = kidsData(false);
   timeless[0].agents[0] = agent("k-nowait", K(1), "needs_input", "claude", { sinceEpoch: 0, lastActivityAt: 0 });
   ctx.__setData("workspaces", JSON.stringify(timeless));
-  must(cards().includes("wait time not known · reason not read yet · answer in its tab"), "no time fallback: " + cards().join(" | "));
+  must(cards().includes("reason not read yet · answer in its tab · wait time not known"), "no time fallback: " + cards().join(" | "));
 });
 check("when the plain reason arrives, the ask becomes a wait on its agents and its turn end is not seen", () => {
   ctx.__setData("workspaces", JSON.stringify(kidsData(true)));
@@ -1033,11 +1032,14 @@ const ownerData = (over = {}) => {
     prs: [],
   }];
 };
+const isCard = (n) => linesOf(cardOf(n)).length === 3;
 check("NEEDS YOU holds a dialog wait and a \"Next: you ...\" wait, longest wait first, each with one tag", () => {
   ctx.__setData("workspaces", JSON.stringify(ownerData()));
-  for (const n of ["e-ask", "e-run", "e-cut", "e-decide"]) must(withText((t) => t === "[" + n + "]").length === 2, n + " is not in NEEDS YOU and in its group");
+  for (const n of ["e-ask", "e-run", "e-cut", "e-decide", "e-kids", "e-lead"]) must(withText((t) => t === "[" + n + "]").length === 1, n + " does not show once");
+  for (const n of ["e-ask", "e-run", "e-cut", "e-decide"]) must(isCard(n), n + " is not a card of NEEDS YOU");
   // Subagents still run: it waits on them first. A step for the lead is not the owner's.
-  for (const n of ["e-kids", "e-lead"]) must(withText((t) => t === "[" + n + "]").length === 1, n + " shows in NEEDS YOU");
+  for (const n of ["e-kids", "e-lead"]) must(!isCard(n), n + " shows in NEEDS YOU");
+  must(withText((t) => t === "6 · 4 above").length === 1, "the band does not say that 4 of its 6 sessions stand above");
   const first = (n) => reachable().map((x) => x.props.text).indexOf("[" + n + "]");
   must(first("e-run") < first("e-cut") && first("e-cut") < first("e-ask") && first("e-ask") < first("e-decide"),
     "NEEDS YOU is not sorted by wait: " + ["e-run", "e-cut", "e-ask", "e-decide"].map(first).join(" "));
@@ -1046,7 +1048,18 @@ check("NEEDS YOU holds a dialog wait and a \"Next: you ...\" wait, longest wait 
   for (const [n, t] of [["e-ask", "asked"], ["e-run", "run"], ["e-cut", "run"], ["e-decide", "decide"]]) {
     must(tagOf(n).includes(t), n + " has no tag " + t + ": " + tagOf(n).join(" | "));
   }
-  must(rowText("e-run").includes("waiting 20m"), "the step card does not say how long it waited: " + rowText("e-run").join(" | "));
+  must(rowText("e-run").includes("20m"), "the step card does not say how long it waited: " + rowText("e-run").join(" | "));
+  // The step stands on the card in full: two lines at most, without "you" and without the verb that the tag says.
+  for (const [n, t] of [["e-run", "the merge command"], ["e-cut", "paste the deploy line"], ["e-decide", "approve, then run the deploy"]]) {
+    const step = subtree(cardOf(n)).filter((x) => x.props.text === t);
+    must(step.length === 1 && step[0].props.lineLimit === 2 && step[0].props.help === t, n + " does not show its step once, in two lines at most: " + rowText(n).join(" | "));
+  }
+});
+check("a step that is the owner's has an orange dot, and no orange fill: it asks, it is not blocked", () => {
+  // Card, chip and dot say the same thing in one colour; the fill stays for a session that waits on a prompt.
+  must(cardOf("e-run").props.background !== "#FF9F0A26" && cardOf("e-ask").props.background === "#FF9F0A26", "the fill does not tell a step from a prompt");
+  const marks = subtree(cardOf("e-run")).filter((n) => n.props.size === 7);
+  must(marks.length === 1 && marks[0].props.fill === ORANGE, "the dot of a step for the owner is not orange: " + JSON.stringify(marks.map((n) => n.props.fill)));
 });
 check("a run card copies its exact command and runs nothing; a cut step without one has no Copy", () => {
   const copy = (n) => subtree(cardOf(n)).filter((x) => x.props.text === "Copy");
@@ -1058,9 +1071,10 @@ check("a run card copies its exact command and runs nothing; a cut step without 
   must(clipboard[clipboard.length - 1] === "gh pr merge 7", "Copy wrote " + JSON.stringify(clipboard[clipboard.length - 1]));
   must(cmuxCalls().length === before, "Copy made a cmux call");
 });
-check("the head counts both kinds of wait; the you chip and the idle count stay as they were", () => {
+check("the head counts both kinds of wait, and each session once; the you chip stays as it was", () => {
   must(withText((t) => t === "4 need you").length === 1, "no head count \"4 need you\"");
-  must(withText((t) => t === "5 idle").length === 1, "the idle count changed");
+  // 6 sessions: a step for the owner is in "need you", so it is not in "idle" too.
+  must(withText((t) => t === "2 idle").length === 1, "the head counts a session twice: " + withText((t) => / idle$/.test(t)).map((n) => n.props.text).join(" | "));
   const you = withText((t) => t === "you").find((x) => parentOf(x.id)?.children.map(node).some((m) => m?.props.text === "4"));
   must(you, "the you chip does not count the 4 sessions whose step is yours");
   // The head count taps into the needs filter, which shows both kinds.
@@ -1068,6 +1082,35 @@ check("the head counts both kinds of wait; the you chip and the idle count stay 
   for (const n of ["e-ask", "e-run"]) must(withText((t) => t === "[" + n + "]").length >= 1, n + " is not under the needs filter");
   must(withText((t) => t === "[e-lead]").length === 0, "e-lead shows under the needs filter");
   tap(withText((t) => t === "4 need you")[0]);
+});
+// Seen on a real Mac: a band said "1 · 1 above" with nothing under it, and the owner read that as a session that is missing.
+check("a session that stands above leaves one dim line in its group: it says where the session is, and a click opens its tab", () => {
+  ctx.__setData("workspaces", JSON.stringify(ownerData()));
+  const texts = () => reachable().map((n) => n.props.text);
+  const line = (n) => withText((t) => t === "↑ " + n);
+  const why = (n) => texts()[texts().indexOf("↑ " + n) + 1];
+  for (const n of ["e-decide", "e-ask", "e-cut", "e-run"]) {
+    must(line(n).length === 1 && line(n)[0].props.color === META && why(n) === " · needs you", n + " has no dim line in its group: " + textOf());
+    must(withText((t) => t === "[" + n + "]").length === 1, n + " shows a second row, not a line");
+  }
+  must(!line("e-kids").length && !line("e-lead").length, "a session that stands in its group has the line too");
+  // The line stands where the row would be: under the band, in the order of the tabs.
+  const at = ["6 · 4 above", "↑ e-decide", "↑ e-ask", "↑ e-cut", "↑ e-run", "[e-kids]"].map((t) => texts().indexOf(t));
+  must(at.every((x, i) => x >= 0 && (!i || x > at[i - 1])), "the order: " + at.join(" "));
+  must(withText((t) => t === "4 need you").length === 1 && withText((t) => t === "2 idle").length === 1, "the lines change the head counts");
+  const before = cmuxCalls().length;
+  tap(tapTarget(line("e-ask")[0]));
+  const calls = cmuxCalls().slice(before);
+  must(calls.length === 1 && calls[0].method === "surface.focus" && calls[0].params.surface_id === "SF-2" && calls[0].params.workspace_id === "ws-owner", "the tap: " + JSON.stringify(calls));
+  // A pinned session stands above too, and a folded group hides its lines with its rows.
+  const pinned = ownerData();
+  pinned[0].description += " | @pin: e-lead";
+  ctx.__setData("workspaces", JSON.stringify(pinned));
+  must(line("e-lead").length === 1 && why("e-lead") === " · pinned", "a pinned session has no line: " + textOf());
+  tap(withText((t) => t === "▾")[0]);
+  must(!texts().some((t) => String(t).startsWith("↑ e-")), "a folded group shows the lines");
+  tap(withText((t) => t === "▸")[0]);
+  ctx.__setData("workspaces", JSON.stringify(ownerData()));
 });
 check("the view by state shows a step for the owner in NEEDS YOU only; a card that turns into run gets Copy", () => {
   tap(withText((t) => t === "By state")[0]);
@@ -1081,6 +1124,99 @@ check("the view by state shows a step for the owner in NEEDS YOU only; a card th
   // A line end inside the command would run it on paste: no Copy then.
   ctx.__setData("workspaces", JSON.stringify(ownerData({ "e-run": "next you run the merge command · cmd gh pr merge 7\nrm -rf x" })));
   must(subtree(cardOf("e-run")).filter((x) => x.props.text === "Copy").length === 0, "a command with a line end has a Copy button");
+  ctx.__setData("workspaces", JSON.stringify(workspaces));
+});
+// The owner answers most steps within an hour. The few waits of more than a day stood on top, as the longest wait is first.
+const DAY = 86400;
+const oldWaits = (over = {}) => { const d = ownerData(over); for (const a of d[0].agents) { if (a.id === "e-run") a.lastActivityAt = EPOCH - 4 * DAY; if (a.id === "e-cut") a.lastActivityAt = EPOCH - DAY - 60; } return d; };
+check("a step that starts with a contraction keeps its first word", () => {
+  ctx.__setData("workspaces", JSON.stringify(ownerData({ "e-run": "next you'll run the tests" })));
+  must(rowText("e-run").includes("you'll run the tests"), "the step lost a part of a word: " + rowText("e-run").join(" | "));
+});
+check("a wait of more than a day leaves the cards for one line, stays in its group, and is a card again on a click, a filter or a search", () => {
+  ctx.__setData("workspaces", JSON.stringify(oldWaits()));
+  const line = () => withText((t) => t === "2 older than a day");
+  const once = () => ["e-ask", "e-decide", "e-run", "e-cut"].every((n) => withText((t) => t === "[" + n + "]").length === 1);
+  must(line().length === 1 && once(), "no line for the 2 old waits, or a session shows twice or not at all");
+  must(isCard("e-ask") && isCard("e-decide") && !isCard("e-run") && !isCard("e-cut"), "an old wait is still a card, or a new one is not");
+  must(withText((t) => t === "4 need you").length === 1 && withText((t) => t === "6 · 2 above").length === 1, "the head does not count the old waits, or the band counts them as above");
+  tap(tapTarget(line()[0]));
+  must(line().length === 1 && once() && isCard("e-run") && isCard("e-cut") && withText((t) => t === "6 · 4 above").length === 1, "a click did not open the old waits");
+  must(rowText("e-run").includes("4d") && rowText("e-cut").includes("1d"), "an old card does not give its wait in days");
+  tap(tapTarget(line()[0]));
+  must(!isCard("e-run") && once(), "a second click did not close them");
+  tap(withText((t) => t === "4 need you")[0]);
+  must(line().length === 0 && once() && isCard("e-run"), "the needs filter leaves an old wait behind the line");
+  tap(withText((t) => t === "4 need you")[0]);
+  const field = reachable().find((n) => n.type === "textfield" && n.props.placeholder === "Search agents");
+  ctx.__dispatch(field.id, "edit", JSON.stringify({ text: "e-run" }));
+  must(line().length === 0 && withText((t) => t === "[e-run]").length === 1 && isCard("e-run"), "a search does not show an old wait as a card");
+  ctx.__dispatch(field.id, "edit", JSON.stringify({ text: "" }));
+  // Just under a day is not older than a day.
+  const d = oldWaits();
+  for (const a of d[0].agents) if (a.id === "e-cut") a.lastActivityAt = EPOCH - DAY + 60;
+  ctx.__setData("workspaces", JSON.stringify(d));
+  must(withText((t) => t === "1 older than a day").length === 1 && isCard("e-cut"), "a wait of less than a day counts as older than a day");
+});
+check("details and subagents open under a card, and a session that waits and has a pin shows once", () => {
+  ctx.__setData("workspaces", JSON.stringify(ownerData({ "e-ask": "waits permission prompt · sub 1/2: Lint rules" })));
+  tap(subtree(cardOf("e-ask")).find((n) => n.props.text === "›"));
+  mustContain(textOf(), "Needs input for 5m");
+  tap(subtree(cardOf("e-ask")).find((n) => /^▸\d/.test(n.props.text ?? "")));
+  mustContain(textOf(), "Lint rules");
+  tap(subtree(cardOf("e-ask")).find((n) => /^▾\d/.test(n.props.text ?? "")));
+  tap(subtree(cardOf("e-ask")).find((n) => n.props.text === "⌄"));
+  const d = ownerData();
+  d[0].description += " | @pin: e-run";
+  ctx.__setData("workspaces", JSON.stringify(d));
+  must(withText((t) => t === "[e-run]").length === 1 && isCard("e-run") && withText((t) => t === "PINNED").length === 0, "a pinned session that waits is not in NEEDS YOU only");
+});
+check("the word that the last reply starts with is a pill after the turn ended, never while it works, and never the model", () => {
+  const said = (...words) => ctx.__setData("workspaces", JSON.stringify([{
+    id: "ws-said", title: "ignored", directory: "/work/words", color: "#336699", selected: true, unread: 0,
+    description: ["/work/words", "@home: " + HOME, ...words.map((x, i) => "s-" + i + ": sonnet · said " + x)].join(" | "),
+    tabs: words.map((x, i) => tab(i + 1, "[s-" + i + "] t", { id: E(i + 1) })),
+    agents: words.map((x, i) => agent("s-" + i, E(i + 1), i === 3 ? "working" : "idle", "claude")), prs: [],
+  }]));
+  said("done", "not done", "blocked", "done", "hello");
+  const pill = (n) => subtree(cardOf(n)).filter((x) => x.props.cornerRadius === 4 && x.props.text).map((x) => [x.props.text, x.props.color]);
+  must(JSON.stringify([0, 1, 2, 3, 4].map((i) => pill("s-" + i))) === JSON.stringify([[["done", "#30D158"]], [["not done", YELLOW]], [["blocked", YELLOW]], [], []]),
+    "pills: " + JSON.stringify([0, 1, 2, 3, 4].map((i) => pill("s-" + i))));
+  must(withText((t) => /hello|^said/.test(t)).length === 0, "a word that is no state shows, or stands as the model");
+});
+check("the compaction pill shows from 10; below it the details give the count and no advice", () => {
+  const data = (n) => JSON.stringify([{ id: "ws-comp", title: "ignored", directory: "/work/comp", color: "#336699", selected: true, unread: 0,
+    description: "/work/comp | @home: " + HOME + " | c-1: sonnet · comp " + n, tabs: [tab(1, "[c-1] t", { id: E(9) })], agents: [agent("c-1", E(9), "idle", "claude")], prs: [] }]);
+  ctx.__setData("workspaces", data(9));
+  tap(subtree(cardOf("c-1")).find((n) => n.props.text === "›"));
+  must(withText((t) => /^⟳/.test(t)).length === 0 && withText((t) => t === "9×").length === 1 && !textOf().includes("compacted often"), "9 compactions, which is usual, read as a problem");
+  ctx.__setData("workspaces", data(10));
+  must(withText((t) => t === "⟳10").some((n) => n.props.color === YELLOW), "no yellow pill at 10 compactions");
+  mustContain(textOf(), "compacted often: start a fresh session");
+  tap(subtree(cardOf("c-1")).find((n) => n.props.text === "⌄"));
+});
+check("a title without the host text of the tool; long times in days and hours; no time on a tab that cmux has no record of", () => {
+  ctx.__setData("workspaces", JSON.stringify([{
+    id: "ws-host", title: "ignored", directory: "/work/host", color: "#336699", selected: true, unread: 0,
+    description: ["/work/host", "@home: " + HOME, "t-1: sonnet · title Fix the login form", "t-2: sonnet", "t-4: sonnet", E(3) + ": ended · sess not-an-id · dir /tmp/x"].join(" | "),
+    tabs: [tab(1, "[t-1] [my-mac-of-demo] Claude Code", { id: E(1) }), tab(2, "[t-2] [a-b] Review the diff", { id: E(2) }), tab(3, "[t-3 ended] Old work", { id: E(3) }), tab(4, "[t-4] [fix-the-login-form] now", { id: E(4) })],
+    agents: [agent("t-1", E(1), "working", "claude", { sinceEpoch: EPOCH - 3 * DAY - 15 * 3600 }), agent("t-2", E(2), "idle", "claude"), agent("t-4", E(4), "idle", "claude")], prs: [],
+  }]));
+  must(withText((t) => t.includes("my-mac-of-demo")).length === 0 && rowText("t-1").includes("Fix the login form"), "the host text shows, or the session title does not replace it: " + rowText("t-1").join(" | "));
+  must(rowText("t-2").includes("[a-b] Review the diff"), "a short part in brackets that the owner wrote was dropped: " + rowText("t-2").join(" | "));
+  must(rowText("t-4").includes("[fix-the-login-form] now"), "a long part in brackets that the owner wrote was dropped: " + rowText("t-4").join(" | "));
+  must(rowText("t-1").includes("3d 15h"), "87 hours do not read 3d 15h: " + rowText("t-1").join(" | "));
+  must(!rowText("t-3 ended").some((t) => /^\d+[smhd]/.test(t)), "a tab with no record has a time: " + rowText("t-3 ended").join(" | "));
+});
+check("two sessions of one tool with the same id from cmux have a row each, and open their details one at a time", () => {
+  ctx.__setData("workspaces", JSON.stringify([{
+    id: "ws-twin", title: "ignored", directory: "/work/twin", color: "#336699", selected: true, unread: 0, description: "/work/twin | w-1: sonnet · tok 1000 | w-2: sonnet · tok 2000",
+    tabs: [tab(1, "[w-1] t", { id: E(1) }), tab(2, "[w-2] t", { id: E(2) })], agents: [agent("same", E(1), "idle", "claude"), agent("same", E(2), "idle", "claude")], prs: [],
+  }]));
+  must(cardOf("w-1") && cardOf("w-2"), "one of the two has no row");
+  tap(subtree(cardOf("w-1")).find((n) => n.props.text === "›"));
+  must(withText((t) => t === "⌄").length === 1 && withText((t) => t === "›").length === 1, "a click opened the details of both");
+  tap(withText((t) => t === "⌄")[0]);
   ctx.__setData("workspaces", JSON.stringify(workspaces));
 });
 // A workspace that began with no description: label-tabs.py left only its own parts there, so the text starts
@@ -1173,7 +1309,7 @@ check("a row that waits on a permission prompt has no Approve item", () => {
   const approveText = () => withText((t) => /approve/i.test(t.replace(/no auto-approve/g, "")));
   must(approveText().length === 0, "an Approve item shows");
   ctx.__setData("clock", JSON.stringify({ epoch: EPOCH + 600 }));
-  must(withText((t) => t === "waiting 15m · no auto-approve · allow or deny in its tab").length === 1, "no no-auto-approve cue past 10 minutes");
+  must(withText((t) => t === "permission prompt · allow or deny in its tab · no auto-approve").length === 1, "no no-auto-approve cue past 10 minutes");
   must(approveText().length === 0, "an Approve item shows past 10 minutes");
   ctx.__setData("clock", JSON.stringify({ epoch: EPOCH }));
 });
@@ -1279,6 +1415,23 @@ check("two or more empty workspaces fold into one line that opens on a click; a 
   tap(parentOf(withText((t) => t === "2 idle workspaces")[0].id));
   must(withText((t) => t === "same 2").length === 1 && withText((t) => t === "other").length === 1, "a click did not open the idle workspaces, or the repeated name has no number");
   tap(parentOf(withText((t) => t === "2 idle workspaces")[0].id));
+  ctx.__setData("workspaces", JSON.stringify(workspaces));
+});
+
+// Seen on a real Mac: two ended sessions stood in a workspace that the panel called idle, and nothing said so.
+check("an idle workspace says how many ended sessions its tabs hold", () => {
+  const ws = (id, dir, over) => ({ id, title: "ignored", directory: dir, description: dir, color: "#336699", selected: false, unread: 0, tabs: [], agents: [], prs: [], ...over });
+  ctx.__setData("workspaces", JSON.stringify([ws("ws-d", "/work/plain", { selected: true }),
+    ws("ws-e", "/work/held", { tabs: [tab(1, "[h-1 ended] t", { id: B(1) }), tab(2, "[h-2 ended] t", { id: B(2) })],
+      // One with a cmux record (and a helper run in the same tab), one that only the watcher knows.
+      agents: [agent("h-1", B(1), "ended", "claude", { lastActivityAt: EPOCH - 86400 }), agent("h-1b", B(1), "ended", "claude", { lastActivityAt: EPOCH - 90000 })],
+      description: "/work/held | " + B(2) + ": ended · sess 11111111-2222-3333-4444-555555555555 · gone · safe" })]));
+  const fold = () => parentOf(withText((t) => t === "2 idle workspaces")[0].id);
+  tap(fold());
+  const notes = withText((t) => /^\d+ ended$/.test(t));
+  must(notes.length === 1 && notes[0].props.text === "2 ended" && subtree(parentOf(notes[0].id)).some((n) => n.props.text === "held"),
+    "the idle line: " + notes.map((n) => n.props.text).join(" | "));
+  tap(fold());
   ctx.__setData("workspaces", JSON.stringify(workspaces));
 });
 
@@ -1408,6 +1561,10 @@ check("a tab whose session has gone shows as an ended row, also with no cmux rec
     tabs: [tab(8, "[gone-8 ended] Ship notes"), tab(9, "[gone-9 ended] Claude Code")],
     agents: [], prs: [],
   }]));
+  // gone-8 has nothing to read and nothing to lose, so the list leaves it out until "ended" is on. It can still be closed.
+  must(withText((t) => t === "[gone-8 ended]" || t === "Ship notes").length === 0, "a safe tab whose folder is gone shows while ended rows are off");
+  must(withText((t) => t === "Close Safe Tabs (1)").length === 1 && parentOf(withText((t) => t === "ended")[0].id).children.map(node).some((n) => n?.props.text === "2"), "the tab that the list leaves out is not counted, or cannot be closed");
+  tap(tapTarget(withText((t) => t === "ended")[0]));
   mustContain(textOf(), "Ship notes");
   must(withText((t) => /gone-9/.test(t)).length >= 1, "the tab with no session id has no row: " + textOf().slice(0, 600));
   for (const m of withText((t) => t === "›")) tap(m);
@@ -1430,6 +1587,101 @@ check("a tab whose session has gone shows as an ended row, also with no cmux rec
   must(copy.length === 2, "the resume and brief lines do not each have a Copy button: " + copy.length);
   tap(copy[0]);
   must(clipboard.includes("cd '~/work/my app' && CLAUDE_CONFIG_DIR=~/.claude-work claude --resume " + SID), "Copy wrote " + JSON.stringify(clipboard.slice(-1)));
+  tap(tapTarget(withText((t) => t === "ended")[0]));
+  ctx.__setData("workspaces", JSON.stringify(workspaces));
+});
+
+check("a tool that runs in a tab has one row, also when cmux has no live agent for that tab", () => {
+  // Seen on a real Mac: Codex ran in a tab for two days, cmux had lost its record, and the panel had no row for it.
+  const show = (part, agents) => ctx.__setData("workspaces", JSON.stringify([{
+    id: "ws-tool", title: "ignored", directory: "/work/tool", color: "#336699", selected: true, unread: 0,
+    description: ["/work/tool", "@home: " + HOME, E(1) + ": " + part].join(" | "),
+    tabs: [tab(1, "Assess the skill | app", { id: E(1) })], agents, prs: [],
+  }]));
+  const row = () => withText((t) => t === "Assess the skill | app").map(tapTarget).filter((n) => n && n.props.cornerRadius === 10);
+  const texts = () => subtree(row()[0]).map((n) => n.props.text);
+  const old = agent("run-1", E(1), "ended", "codex", { lastActivityAt: EPOCH - DAY });
+  for (const agents of [[], [old]]) {
+    show("screen idle · tool codex · ctx 20% · said done", agents);
+    must(row().length === 1, "no row for the tool, or more than one, with " + agents.length + " old records: " + textOf().slice(0, 300));
+    must(["20%", "done"].every((t) => texts().includes(t)), "the row has no context or state word: " + texts().join(" | "));
+    must(withText((t) => t === "codex").length === 1, "the group line does not name the tool that all its rows share");
+    must(!texts().some((t) => /^\d+[smhd]/.test(t ?? "")), "the row has a time that nobody measured: " + texts().join(" | "));
+    must(withText((t) => t === "1 idle").length === 1, "the head does not count it");
+  }
+  const before = cmuxCalls().length;
+  tap(row()[0]);
+  must(cmuxCalls().slice(before).some((c) => c.method === "surface.focus"), "a click does not go to the tab");
+  show("screen asks · tool codex", []);
+  must(withText((t) => t === "1 need you").length === 1 && row().length === 1, "a question on its screen does not reach NEEDS YOU");
+  show("screen idle · tool codex", [agent("run-2", E(1), "working", "codex")]);
+  must(row().length === 1 && withText((t) => t === "1 working").length === 1, "the agent that cmux lists does not win");
+  show("screen idle", []);
+  must(row().length === 0, "a tab with no tool in it has a row");
+  ctx.__setData("workspaces", JSON.stringify(workspaces));
+});
+check("a Claude Code session that moved to the background keeps its row", () => {
+  // Seen on a real Mac: cmux stops reporting such a session, and its tab, which still shows it, had no row.
+  const show = (part, agents = []) => ctx.__setData("workspaces", JSON.stringify([{
+    id: "ws-moved", title: "ignored", directory: "/work/app", color: "#336699", selected: true, unread: 0,
+    description: ["/work/app", "@home: " + HOME, "moved plan: Fable 5.2 high · " + part + " · ctx 20%"].join(" | "),
+    tabs: [tab(1, "[moved plan] Plan the work", { id: E(1) })], agents, prs: [],
+  }]));
+  const rows = () => withText((t) => t === "Plan the work").map(tapTarget).filter((n) => n && n.props.cornerRadius === 10);
+  show("tool claude · state working", [agent("run-1", E(1), "ended", "claude", { lastActivityAt: EPOCH - DAY })]);
+  must(rows().length === 1 && withText((t) => t === "1 working").length === 1, "no row, or not as working: " + textOf().slice(0, 300));
+  show("tool claude · state needs_input · waits permission prompt · asked " + (EPOCH - 120));
+  must(withText((t) => t === "1 need you").length === 1, "its question does not reach NEEDS YOU: " + textOf().slice(0, 300));
+  // Its state comes from a file, one pass old at most: a typed command could answer a prompt that opened since then.
+  show("tool claude · state idle");
+  must(withText((t) => t === "Copy /compact").length === 1 && withText((t) => t === "Send /compact").length === 0, "the menu types into its tab");
+  show("tool claude · state idle", [agent("run-2", E(1), "idle", "claude")]);
+  must(rows().length === 1 && withText((t) => t === "Send /compact").length === 1, "the session that cmux lists lost its row or its Send");
+  // cmux has no time for such a row: the watcher gives the time of the last change of the state.
+  const times = () => subtree(rows()[0]).map((n) => n.props.text);
+  show("tool claude · state working · since " + (EPOCH - 120));
+  must(times().includes("2m"), "the row has no time: " + times().join(" | "));
+  show("tool claude · state idle · since " + (EPOCH - 7300));
+  must(times().includes("2h") && withText((t) => t === "1h+").length === 1, "an idle row has no time, or is not in the 1h+ chip: " + times().join(" | "));
+  ctx.__setData("workspaces", JSON.stringify(workspaces));
+});
+check("the time of a state that the watcher reads wins over the time of cmux", () => {
+  // Seen on a real Mac: cmux missed a pause of an Antigravity session and showed 2h 29m for a turn of 23 seconds.
+  const show = (part) => ctx.__setData("workspaces", JSON.stringify([{
+    id: "ws-since", title: "ignored", directory: "/work/app", color: "#336699", selected: true, unread: 0,
+    description: ["/work/app", "@home: " + HOME, E(1) + ": Neon 4 high · tool agy · " + part].join(" | "),
+    tabs: [tab(1, "[app-b8] Improve the work", { id: E(1) })],
+    agents: [agent("run-1", E(1), "working", "antigravity", { sinceEpoch: EPOCH - 8940, lastActivityAt: EPOCH - 9000 })], prs: [],
+  }]));
+  const texts = () => subtree(withText((t) => t === "Improve the work").map(tapTarget).find((n) => n && n.props.cornerRadius === 10)).map((n) => n.props.text);
+  show("state working · since " + (EPOCH - 23));
+  must(texts().includes("23s") && !texts().includes("2h 29m"), "the row shows the time of cmux: " + texts().join(" | "));
+  show("state working · since soon");
+  must(texts().includes("2h 29m"), "a malformed time hides the time of cmux: " + texts().join(" | "));
+  ctx.__setData("workspaces", JSON.stringify(workspaces));
+});
+check("a title that only repeats the session name stands once, also with the mark of a stalled session", () => {
+  ctx.__setData("workspaces", JSON.stringify([{
+    id: "ws-twice", title: "ignored", directory: "/work/twice", color: "#336699", selected: true, unread: 0,
+    description: ["/work/twice", "@home: " + HOME, "Focus drift: sonnet · title Focus drift"].join(" | "),
+    tabs: [tab(1, "[Focus drift ?] Claude Code", { id: E(1) })], agents: [agent("f-1", E(1), "working", "claude")], prs: [],
+  }]));
+  must(rowText("Focus drift ?").filter((t) => t === "Focus drift").length === 0, "the name stands twice: " + rowText("Focus drift ?").join(" | "));
+  ctx.__setData("workspaces", JSON.stringify(workspaces));
+});
+check("Close Safe Tabs takes only the tabs of the account that is chosen, also those that the list leaves out", () => {
+  const gone = (n, acct) => T(n) + ": ended · sess 11111111-2222-3333-4444-55555555555" + n + " · dir ~/x · last /tmp/lane-" + n + " · gone · safe · acct " + acct;
+  ctx.__setData("workspaces", JSON.stringify([{
+    id: "ws-accts", title: "ignored", directory: "/work/accts", color: "#336699", selected: true, unread: 0,
+    description: ["/work/accts", "@home: " + HOME, "k-1: sonnet · acct home", "k-2: sonnet · acct office", gone(3, "home"), gone(4, "office")].join(" | "),
+    tabs: [tab(1, "[k-1] t"), tab(2, "[k-2] t"), tab(3, "[k-3 ended] t"), tab(4, "[k-4 ended] t")],
+    agents: [agent("k-1", T(1), "working", "claude"), agent("k-2", T(2), "working", "claude")], prs: [],
+  }]));
+  const chip = () => tapTarget(withText((t) => t === "office").find((n) => parentOf(n.id)?.children.map(node).some((c) => c?.props.text === "1")));
+  must(withText((t) => t === "Close Safe Tabs (2)").length === 1, "the two safe tabs are not both offered without a filter");
+  tap(chip());
+  must(withText((t) => t === "Close Safe Tabs (1)").length === 1 && withText((t) => t === "Yes, close all 1: k-4").length === 1, "the item closes a tab of an account that the filter hides");
+  tap(tapTarget(withText((t) => t === "✕ Reset")[0]));
   ctx.__setData("workspaces", JSON.stringify(workspaces));
 });
 
@@ -1475,8 +1727,9 @@ check("Antigravity watcher state overrides stale cmux working status, shows titl
   ]));
   const texts = reachable().map((n) => n.props?.text).filter(Boolean);
   must(texts.includes("Cosmic Audit"), "generic Terminal title was not replaced by sessTitle: " + texts.join(" | "));
-  must(texts.includes("1 idle") && !texts.includes("1 working"), "stale cmux working status was not overridden by state idle: " + texts.join(" | "));
-  must(texts.includes("→ you"), "your-turn pill missing for idle Antigravity session");
+  // Only an idle session can owe a step, and the head counts it once: in "need you", not in "idle" too.
+  must(texts.includes("1 need you") && !texts.includes("1 idle") && !texts.includes("1 working"), "stale cmux working status was not overridden by state idle: " + texts.join(" | "));
+  must(texts.includes("review") && texts.includes("check the diff"), "no card with the step of the idle Antigravity session");
   must(texts.includes("Neon"), "model column missing for Antigravity session");
   const before = cmuxCalls().length;
   const agyButtons = withText((t) => t === "New Antigravity");
@@ -1502,8 +1755,8 @@ check("Antigravity approval highlight, wait timer, Details, counts, resume note,
     agents: [agent("antigravity", B(1), "working", "antigravity"), agent("antigravity", B(2), "working", "antigravity")], prs: [],
   }]));
   let texts = withText(() => true).map((n) => n.props.text);
-  must(texts.includes("NEEDS YOU") && texts.includes("asked · permission: glab"), "waiting agy missing from NEEDS YOU: " + texts.join(" | "));
-  must(texts.some((t) => /waiting 5m .*allow or deny in its tab/.test(t)), "wait timer missing or wrong: " + texts.join(" | "));
+  must(texts.includes("NEEDS YOU") && texts.includes("asked") && texts.includes("permission: glab · allow or deny in its tab"), "waiting agy missing from NEEDS YOU: " + texts.join(" | "));
+  must(rowText("app-aa").includes("5m"), "wait timer missing or wrong: " + rowText("app-aa").join(" | "));
   must(texts.includes("1 need you") && texts.includes("1 working"), "head counts did not reflect agy state needs_input: " + texts.join(" | "));
   must(texts.includes("1/3 · Write tests"), "active steps not shown on working agy row: " + texts.join(" | "));
   must(texts.includes("Antigravity · settings.json"), "Open Config missing Antigravity settings.json");
@@ -1552,49 +1805,419 @@ check("a packet makes no READY TO LAUNCH block or card", () => {
   ctx.__setData("workspaces", JSON.stringify(workspaces));
 });
 
-// Report back: a worker launched from a packet links to its lead; a report gets "Paste report into <lead>", which
-// runs only report-send.sh with five ids in a tab of its own. No lead session id, a lead name on two tabs or no
-// report gives no item (fail closed); a pasted report leaves the lead's count.
-check("a launched worker shows its lead, and Paste report runs only report-send.sh with ids", () => {
-  const P = "/private/tmp/claude/session-prompts-demo.md", H = "0123456789abcdef";
+// Report back: a worker stands under its lead; a report gets "Send report to <lead>", which runs only report-send.sh
+// with four ids in a tab of its own. No lead session id, a lead name on two tabs or no report gives no item (fail
+// closed: the session id comes by name); a report that was sent leaves the lead's count.
+check("a worker's report counts in its lead's line, and Send report runs only report-send.sh with ids", () => {
   const W = (n) => "99999999-0000-0000-0000-00000000000" + n, WS = "99999999-0000-0000-0000-0000000000AA";
   const SIDL = "aaaaaaaa-1111-2222-3333-444444444444", SIDW = "bbbbbbbb-1111-2222-3333-444444444444";
   const crewData = (worker, lead = "lead-1: sonnet · sess " + SIDL, more = []) => ctx.__setData("workspaces", JSON.stringify([{
     id: WS, title: "crew", directory: "/work/crew", color: "#336699", selected: true, unread: 0,
-    description: ["/work/crew", "@home: " + HOME, "@packets: " + P + "=4=lead-1=" + W(2) + "=" + H + "=Report back",
+    description: ["/work/crew", "@home: " + HOME, "@crew: " + W(2) + "=" + W(1) + "=Write the report",
       lead, "wk-2: sonnet · sess " + SIDW + (worker ? " · " + worker : "")].join(" | "),
     tabs: [tab(1, "[lead-1] t", { id: W(1) }), tab(2, "[wk-2] t", { id: W(2).toLowerCase() }), ...more],
     agents: [agent("lead-1", W(1), "idle", "claude"), agent("wk-2", W(2).toLowerCase(), "idle", "claude")], prs: [],
   }]));
   const texts = () => withText(() => true).map((n) => n.props.text);
-  const paste = () => withText((t) => t === "Paste report into lead-1");
+  const send = () => withText((t) => t === "Send report to lead-1");
   crewData("report ready");
-  must(texts().includes("← lead-1") && texts().includes("1 report"), "no lead pill or report count: " + texts().join(" | "));
-  must(paste().length === 1, "Paste report items: " + paste().length);
+  must(texts().includes("Write the report") && texts().includes("report") && texts().includes("1 report"), "no worker line or report count: " + texts().join(" | "));
+  must(send().length === 1, "Send report items: " + send().length);
   const before = cmuxCalls().length;
-  tap(paste()[0]);
+  tap(send()[0]);
   const calls = cmuxCalls().slice(before);
   must(calls.length === 1 && calls[0].method === "surface.create" && calls[0].params.workspace_id === WS && String(calls[0].params.focus) === "false"
     && calls[0].params.initial_command === "\"$SHELL\" -lic '\"$HOME/.config/cmux/scripts/report-send.sh\" "
-      + [W(2).toLowerCase(), SIDW, W(1), WS, SIDL].join(" ") + "'", "Paste report: " + JSON.stringify(calls));
+      + [W(2).toLowerCase(), SIDW, W(1), SIDL].join(" ") + "'", "Send report: " + JSON.stringify(calls));
   for (const m of withText((t) => t === "›")) tap(m);
   mustContain(textOf(), "wk-2 idle (report)");
-  mustContain(textOf(), "ready: Paste report into lead-1 (row menu)");
-  crewData("report pasted");
-  must(texts().includes("pasted") && !texts().includes("1 report"), "a pasted report still counts: " + texts().join(" | "));
-  must(paste().length === 0, "a pasted report still offers Paste: " + paste().length);
+  mustContain(textOf(), "ready: Send report to lead-1 (row menu)");
+  crewData("report sent");
+  tap(tapTarget(withText((t) => t.includes("1 worker"))[0]));  // a worker with nothing to say folds into the line of its lead
+  must(texts().includes("sent") && !texts().includes("1 report"), "a report that was sent still counts: " + texts().join(" | "));
+  must(send().length === 0, "a report that was sent still offers Send: " + send().length);
   crewData("report unsafe-hidden");
-  must(texts().includes("unsafe") && paste().length === 1, "an unsafe report: " + texts().join(" | "));
+  must(texts().includes("unsafe") && send().length === 1, "an unsafe report: " + texts().join(" | "));
   mustContain(textOf(), "copied: unsafe text (hidden characters)");
   crewData("report nolead");
   must(texts().includes("no lead"), "a report with no lead record: " + texts().join(" | "));
-  mustContain(textOf(), "copied: no Claude Code record of lead-1");
+  mustContain(textOf(), "copied: lead-1 does not run in its tab now");
   crewData("report ready", "lead-1: sonnet");
-  must(texts().includes("← lead-1") && paste().length === 0, "a lead with no session id got a Paste item");
+  must(texts().includes("Write the report") && send().length === 0, "a lead with no session id got a Send item");
   crewData("report ready", undefined, [tab(3, "[lead-1] other", { id: W(3) })]);
-  must(!texts().includes("← lead-1") && paste().length === 0, "a lead name on two tabs still links");
+  must(texts().includes("Write the report") && send().length === 0, "a lead name on two tabs got a Send item, or lost its worker");
   crewData("");
-  must(texts().includes("← lead-1") && paste().length === 0, "a worker with no report got a Paste item");
+  must(texts().includes("Write the report") && send().length === 0, "a worker with no report got a Send item");
+  ctx.__setData("workspaces", JSON.stringify(workspaces));
+});
+
+// An old wait is no card, so the worker stands under its lead. A folded line there would leave it in no place at all.
+check("a worker that has waited for more than a day keeps its line under an idle lead", () => {
+  const W = (n) => "99999999-0000-0000-0000-00000000000" + n;
+  ctx.__setData("workspaces", JSON.stringify([{
+    id: "99999999-0000-0000-0000-0000000000AA", title: "crew", directory: "/work/crew", color: "#336699", selected: true, unread: 0, prs: [],
+    description: ["/work/crew", "@home: " + HOME, "@crew: " + W(8) + "=" + W(7) + "=Write the report", "lead-1: sonnet", "wk-2: sonnet"].join(" | "),
+    tabs: [tab(1, "[lead-1] t", { id: W(7) }), tab(2, "[wk-2] t", { id: W(8) })],
+    agents: [agent("lead-1", W(7), "idle", "claude"), { ...agent("wk-2", W(8), "needs_input", "claude"), lastActivityAt: EPOCH - DAY - 3600, sinceEpoch: EPOCH - DAY - 3600 }],
+  }]));
+  const shown = (t) => withText((x) => x === t).length;
+  must(shown("1 older than a day") === 1 && shown("1 needs you") === 1 && shown("Write the report") === 1, "the worker has no line: " + textOf());
+  ctx.__setData("workspaces", JSON.stringify(workspaces));
+});
+
+// "Show Changes" opens cmux's own diff viewer on the repo that the watcher names. The folder is text from a file path, so
+// it goes only as the tab's folder and never into the command; a folder with other characters gives no item.
+check("Show Changes runs one fixed command in the session's repo, and a session with no safe repo has no item", () => {
+  const W = (n) => "99999999-0000-0000-0000-00000000000" + n, WS = "99999999-0000-0000-0000-0000000000AA";
+  const show = (repo) => {
+    ctx.__setData("workspaces", JSON.stringify([{
+      id: WS, title: "shop", directory: "/work", color: "#336699", selected: true, unread: 0, prs: [],
+      description: ["/work", "@home: " + HOME, "app-1: opus" + (repo ? " · repo " + repo : "")].join(" | "),
+      tabs: [tab(1, "[app-1] t", { id: W(1) })], agents: [agent("app-1", W(1), "idle", "claude")],
+    }]));
+    return withText((t) => t === "Show Changes");
+  };
+  for (const repo of ["", "/work/$(id)", "/work/a'b", "/work/../etc", "work/shop"]) must(show(repo).length === 0, "an item for the repo \"" + repo + "\"");
+  must(withText((t) => t === "opus").length >= 1, "the repo took the place of the model");
+  const item = show("~/work/shop app")[0], before = cmuxCalls().length;
+  tap(item);
+  const calls = cmuxCalls().slice(before);
+  must(calls.length === 1 && calls[0].method === "surface.create" && calls[0].params.workspace_id === WS
+    && calls[0].params.working_directory === HOME + "/work/shop app", "Show Changes: " + JSON.stringify(calls));
+  // The check of the repo comes before the viewer: the diff runs the programs that a repo sets for itself.
+  const [, guard] = calls[0].params.initial_command.match(/^"\$SHELL" -lic 'if (.*?); then cd; echo /) ?? [];
+  must(guard && calls[0].params.initial_command.includes("; else SWIFT_DETERMINISTIC_HASHING=1 cmux diff --branch --workspace " + WS + " --surface " + W(1)
+    + " --cwd \"$PWD\" --focus true && exec cmux close-surface --surface \"$CMUX_SURFACE_ID\" --force; fi; exec env "), "command: " + calls[0].params.initial_command);
+  // The same check with real git: it refuses each way that ran a program in a test, and no ordinary repo.
+  const box = fs.mkdtempSync(path.join(os.tmpdir(), "changes-")), prog = path.join(box, "prog.sh");
+  const env = { PATH: process.env.PATH, HOME: box, GIT_CONFIG_NOSYSTEM: "1" };
+  const git = (dir, ...args) => execFileSync("git", ["-c", "user.name=t", "-c", "user.email=t@example.invalid", "-c", "protocol.file.allow=always", ...args], { cwd: dir, env, stdio: "pipe" });
+  const repo = (name, setUp) => {
+    const dir = path.join(box, name);
+    fs.mkdirSync(dir);
+    git(dir, "init", "-q");
+    git(dir, "commit", "-q", "--allow-empty", "-m", "first");
+    setUp(dir);
+    return dir;
+  };
+  try {
+    fs.writeFileSync(path.join(box, ".gitconfig"), "[filter \"lfs\"]\n\tclean = git-lfs clean\n");
+    const set = (key, value) => (dir) => git(dir, "config", key, value);
+    const hook = (dir, folder) => { fs.mkdirSync(path.join(dir, folder), { recursive: true }); fs.writeFileSync(path.join(dir, folder, "post-index-change"), "", { mode: 0o755 }); };
+    const plain = repo("plain", set("remote.origin.url", "https://example.invalid/x"));
+    // The same folder in another letter case, as a session can name it (on a disk that ignores the case, the usual one on a Mac).
+    const shout = path.join(box, "PLAIN");
+    const open = [plain, ...(fs.existsSync(shout) ? [shout] : []), repo("own-hooks-folder", set("core.hooksPath", ".husky")), repo("usual-settings", (dir) => {
+      // The settings that git, gh, VS Code and Git LFS write for themselves.
+      for (const key of ["branch.a.b.remote", "branch.a.b.github-pr-owner-number", "branch.a.b.vscode-merge-base", "remote.up.stream.fetch", "remote.origin.gh-resolved",
+        "extensions.worktreeConfig", "lfs.repositoryformatversion", "submodule.active", "pull.rebase", "user.email"]) set(key, "false")(dir);
+    })];
+    const refused = [repo("fsmonitor", set("core.fsmonitor", prog)), repo("textconv", set("diff.x.textconv", prog)), repo("filter", set("filter.x.clean", prog)),
+      repo("bytes", (dir) => fs.appendFileSync(path.join(dir, ".git", "config"), Buffer.from("[diff \"\xff\"]\n\ttextconv = x\n", "latin1"))),
+      // A diff in a partial clone downloads files, and the download runs more programs of the repo (uploadpack, sshCommand).
+      repo("partial", set("remote.origin.promisor", "true")), repo("partial-extension", set("extensions.partialClone", "origin")), repo("hook", (dir) => hook(dir, ".git/hooks")),
+      repo("hooks-path", (dir) => { set("core.hooksPath", ".husky")(dir); hook(dir, ".husky"); }), repo("submodule", (dir) => git(dir, "submodule", "--quiet", "add", plain, "sub")),
+      // The check must look at the repo that cmux takes: an empty ".git" in a folder of a repo is no repo, so git goes up.
+      path.join(repo("folder-in-repo", (dir) => { git(dir, "submodule", "--quiet", "add", plain, "sub"); git(dir, "config", "--unset", "submodule.sub.active"); fs.mkdirSync(path.join(dir, "in", ".git"), { recursive: true }); }), "in"),
+      repo("submodule-not-listed", (dir) => git(dir, "update-index", "--add", "--cacheinfo", "160000," + "1".repeat(40) + ",sub")),
+      repo("config-hook", set("hook.x.command", prog)), repo("lfs-extension", set("lfs.extension.x.clean", prog)), repo("diff-submodule", set("diff.submodule", "diff")),
+      repo("include", set("include.path", "/nowhere")), repo("looks-usual", set("remote.a.url.uploadpack", prog)), repo("unreadable", (dir) => { fs.rmSync(path.join(dir, ".git"), { recursive: true }); fs.writeFileSync(path.join(dir, ".git"), "gitdir: /nowhere\n"); })];
+    // The check prints nothing: a name from the repo's config can hold codes that the terminal obeys.
+    const stops = (dir) => {
+      const r = spawnSync("sh", ["-c", guard], { cwd: dir, env: { ...env, PWD: dir } });
+      must(r.stdout.length + r.stderr.length === 0, path.basename(dir) + ": the check prints " + r.stdout + r.stderr);
+      return r.status === 0;
+    };
+    must(open.every((dir) => !stops(dir)), "an ordinary repo is refused: " + open.filter(stops).map((d) => path.basename(d)));
+    must(refused.every(stops), "opened, though a program of the repo would run: " + refused.filter((d) => !stops(d)).map((d) => path.basename(d)));
+    // The login shell can have its own "git" and "grep" (an alias, a function) that answer otherwise.
+    const own = spawnSync("sh", ["-c", "git() { :; }; grep() { return 1; }; " + guard], { cwd: refused[0], env });
+    must(own.status === 0, "a grep of the login shell opens a repo that sets a program");
+  } finally {
+    fs.rmSync(box, { recursive: true, force: true });
+  }
+  ctx.__setData("workspaces", JSON.stringify(workspaces));
+});
+
+// AACC (a board that starts workers): a worker that it queued waits for the owner's Start, so it gets a NEEDS YOU card.
+// The panel starts nothing: a tap opens the board with one fixed command.
+check("an AACC worker that waits for Start is a NEEDS YOU card, and a tap opens the board only", () => {
+  const ID = "0123456789ab";
+  const board = (part) => ctx.__setData("workspaces", JSON.stringify([{ ...workspaces[0], description: apiDescription + " | @aacc: " + part }, ...workspaces.slice(1)]));
+  const shown = (t) => withText((x) => x === t);
+  const TITLE = "Fix the login test now", good = ID + "=codex=" + (EPOCH - 300) + "=shop api=" + TITLE;
+  board(good);
+  must(shown("2 need you").length === 1, "the head does not count the card: " + withText((t) => t.includes("need you")).map((n) => n.props.text).join(" | "));
+  must(shown(TITLE).length === 1 && shown("start").length === 1, "no card: " + textOf());
+  const row = tapTarget(shown(TITLE)[0]), under = (n) => [n, ...n.children.map(node).filter(Boolean).flatMap(under)];
+  const line = under(row).find((n) => String(n.props.text ?? "").includes("AACC board"));
+  must(line?.props.text === "click opens the AACC board · shop api" && ["codex", "5m"].every((t) => under(row).some((n) => n.props.text === t)), "the card does not say how long, what to do, where and who");
+  // A gap with the same rank as a text takes half of the line, so the text is cut while the line still has space.
+  for (const text of [shown(TITLE)[0], line]) {
+    const gaps = [...row.children, ...parentOf(text.id).children].map(node).filter((n) => n?.type === "spacer");
+    must(gaps.length === 1 && (text.props.layoutPriority ?? 0) > (gaps[0].props.layoutPriority ?? 0), "a gap cuts the text: " + text.props.text);
+  }
+  must(under(row).some((n) => n.type === "circle" && n.props.fill === "#FF9F0A"), "the card has no orange dot, as the rows above it have");
+  const before = cmuxCalls().length;
+  ctx.__dispatch(tapTarget(shown(TITLE)[0]).id, "tap", null);
+  const calls = cmuxCalls().slice(before);
+  must(calls.length === 1 && calls[0].method === "surface.create" && calls[0].params.initial_command.startsWith("\"$SHELL\" -lic 'aacc open; exec ")
+    && !JSON.stringify(calls[0]).includes(ID) && !JSON.stringify(calls[0]).includes("login"), "the tap: " + JSON.stringify(calls));
+  tap(shown("By state")[0]);
+  must(shown(TITLE).length === 1, "By state shows the card " + shown(TITLE).length + " times");
+  tap(shown("Sessions")[0]);
+  // With a known lead, the card names it, and the line under the lead counts this worker.
+  board(good + "=" + T(2));
+  must(shown("click opens the AACC board · for worker-2").length === 1, "the card does not name its lead: " + textOf());
+  must(shown("1 worker").length === 1 && shown("1 needs you").length === 1 && shown("1 needs you")[0].props.color === ORANGE, "the lead does not count the worker that waits for Start");
+  // The filters: the card belongs to "needs you" and to no other chip.
+  tap(shown("2 need you")[0]);
+  must(shown(TITLE).length === 1, "the needs filter hides the card");
+  tap(shown("2 working")[0]);
+  must(shown(TITLE).length === 0, "the working filter shows the card");
+  tap(shown("2 working")[0]);
+  // A start that waits for more than a day goes behind the line of the old waits, and opens with them.
+  board(good.replace(String(EPOCH - 300), String(EPOCH - 90000)));
+  must(shown(TITLE).length === 0 && shown("1 older than a day").length === 1 && shown("2 need you").length === 1, "an old start is still a card, or is not counted");
+  tap(tapTarget(shown("1 older than a day")[0]));
+  must(shown(TITLE).length === 1, "a click did not open the old start");
+  tap(tapTarget(shown("1 older than a day")[0]));
+  // A malformed item is left out: an extra field, a tool or an id of another form, a title with a mark that the watcher removes.
+  for (const bad of [good + "=x", good + "==x", good.replace("codex", "co dex"), good.replace(ID, "../x"), good.replace("Fix", "$(id)"), good.replace(String(EPOCH - 300), "soon")]) {
+    board(bad);
+    must(shown("1 need you").length === 1 && shown("start").length === 0, "a malformed item made a card: " + bad);
+  }
+  ctx.__setData("workspaces", JSON.stringify(workspaces));
+});
+
+// A Codex tab has no "[name]" in its title. Its line has the task, and the details of its lead have its tool.
+check("a Codex worker with no session name stands under its lead by its task, and the lead's details list it", () => {
+  const W = (n) => "99999999-0000-0000-0000-00000000000" + n;
+  ctx.__setData("workspaces", JSON.stringify([{
+    id: "ws-cx", title: "cx", directory: "/work/cx", color: "#336699", selected: true, unread: 0,
+    description: ["/work/cx", "@home: " + HOME, "@crew: " + W(2) + "=" + W(1) + "=Fix it", "lead-1: sonnet"].join(" | "),
+    tabs: [tab(1, "[lead-1] t", { id: W(1) }), tab(2, "codex", { id: W(2) })],
+    agents: [agent("lead-1", W(1), "idle", "claude"), agent("cx", W(2), "working", "codex")], prs: [],
+  }]));
+  must(withText((t) => t === "Fix it").length === 1 && withText((t) => t === "codex").length === 1, "no worker line: " + textOf());
+  for (const m of withText((t) => t === "›")) tap(m);
+  mustContain(textOf(), "codex working");
+  ctx.__setData("workspaces", JSON.stringify(workspaces));
+});
+
+// A lead and its workers ("@crew: <worker's tab>=<lead's tab>=<task>;..."). The lead has a name with spaces, its workers
+// run in another workspace, one of them in a Codex tab with no name.
+const C = (n) => "77777777-0000-0000-0000-00000000000" + n;
+const LINKS = [C(3) + "=" + C(1) + "=Build the API", C(4) + "=" + C(1) + "=Write the tests"];
+const TEAM = { lead: "idle", codex: "working", tests: "idle", fields: "said done", links: LINKS, marks: [], sess: " · sess aaaaaaaa-1111-2222-3333-444444444444" };
+const team = (over = {}) => {
+  const d = { ...TEAM, ...over };
+  const ws = (id, name, color, parts, tabs, agents) => ({ id, title: name, directory: "/work/" + name, color, selected: id === "ws-lead", unread: 0,
+    description: ["/work/" + name, ...parts].join(" | "), tabs, agents, prs: [] });
+  ctx.__setData("workspaces", JSON.stringify([
+    ws("ws-lead", "office", "#336699", ["@home: " + HOME, "@crew: " + d.links.join(";"), "Site search rework: opus" + d.sess, "solo-2: opus"],
+      [tab(1, "[Site search rework] Reuse it", { id: C(1) }), tab(2, "[solo-2] Alone", { id: C(2) })],
+      [agent("t1", C(1), d.lead, "claude"), agent("t2", C(2), "idle", "claude")]),
+    ws("ws-build", "workshop", "#996633", ["wk-4: sonnet · " + d.fields, ...d.marks],
+      [tab(3, "codex", { id: C(3) }), tab(4, "[wk-4] session", { id: C(4) })],
+      [agent("t3", C(3), d.codex, "codex"), agent("t4", C(4), d.tests, "claude")]),
+  ]));
+};
+const all = () => reachable().map((n) => n.props.text).filter((t) => typeof t === "string" && t);
+const has = (t) => all().filter((x) => x === t).length;
+const shownTeam = () => all().slice(all().indexOf("Search agents") + 1).join(" | ");
+const teamLine = () => withText((t) => /^(?:[▾▸] )?\d+ workers?\b/.test(t))[0];
+check("workers stand under their lead, also from another workspace, and every session has one place", () => {
+  team();
+  must(teamLine()?.props.text === "▾ 2 workers · 1 working · 1 done", "the line of the lead: " + teamLine()?.props.text);
+  for (const t of ["Build the API", "Write the tests", "[Site search rework]", "[solo-2]"]) must(has(t) === 1, t + " shows " + has(t) + " times: " + shownTeam());
+  must(has("[wk-4]") === 0, "a worker shows under its lead and as a row");
+  const at = ["[Site search rework]", teamLine().props.text, "Build the API", "Write the tests", "[solo-2]", "workshop"].map((t) => all().indexOf(t));
+  must(at.every((x, i) => x >= 0 && (!i || x > at[i - 1])), "the order: " + shownTeam());
+  must(has("├") === 1 && has("└") === 1 && has("codex") === 1 && has("claude") >= 1, "no tree marks or tools: " + shownTeam());
+  const word = (t) => withText((x) => x === t)[0]?.props.color;
+  must(word("working") === "#5AA9FF" && word("done") === "#30D158", "the state words have no state colour: " + word("working") + " " + word("done"));
+  must(has("2 · 2 with lead") === 1, "the band does not say where its sessions are: " + shownTeam());
+  must(!all().some((t) => t.startsWith("← ")), "a worker under its lead also has a lead pill");
+  // A click goes to the worker's own tab, in its own workspace.
+  const before = cmuxCalls().length;
+  ctx.__dispatch(tapTarget(withText((t) => t === "Write the tests")[0]).id, "tap", null);
+  const calls = cmuxCalls().slice(before);
+  must(calls.length === 1 && calls[0].method === "surface.focus" && calls[0].params.surface_id === "SF-4" && calls[0].params.workspace_id === "ws-build", "the tap: " + JSON.stringify(calls));
+});
+check("a worker that waits for the owner is a NEEDS YOU card that names its lead, and the lead's line counts it", () => {
+  team({ fields: "next you choose the page" });
+  const text = rowText("wk-4");
+  must(has("[wk-4]") === 1 && text.includes("decide") && text.includes("for Site search rework"), "the card: " + text.join(" | "));
+  must(has("Write the tests") === 0 && teamLine().props.text === "▾ 2 workers · 1 working", "the worker shows twice, or the line is wrong: " + shownTeam());
+  must(has("1 needs you") === 1 && withText((t) => t === "1 needs you")[0].props.color === ORANGE, "the lead does not say in orange that a worker needs the owner");
+  must(has("2 · 2 elsewhere") === 1, "the band: " + shownTeam());
+  // The lead itself waits: its workers go with it into NEEDS YOU, and their band says so.
+  team({ lead: "needs_input" });
+  const at = ["NEEDS YOU", "[Site search rework]", "Build the API", "Write the tests", "2 · 1 above"].map((t) => all().indexOf(t));
+  must(at.every((x, i) => x >= 0 && (!i || x > at[i - 1])) && has("2 · 2 above") === 1, "the workers are not with their lead: " + shownTeam());
+  must(has("↑ wk-4") === 1 && has(" · with its lead") === 2 && has(" · needs you") === 1, "the groups do not say where the workers and the lead are: " + shownTeam());
+});
+check("workers that are all done fold into the line of their lead; a click opens and closes them", () => {
+  const dots = () => subtree(tapTarget(teamLine())).filter((n) => n.type === "circle").length;
+  must(dots() === 0, "dots on an open line");
+  // The Codex worker ended its turn while the owner looked elsewhere: that is news, so the lines stay open.
+  team({ codex: "idle" });
+  must(has("finished") === 1 && teamLine().props.text === "▾ 2 workers · 1 idle · 1 done", "a finish that the owner did not see is folded: " + shownTeam());
+  team({ links: [LINKS[1]] });
+  must(teamLine().props.text === "▸ 1 worker · 1 done" && has("Write the tests") === 0 && dots() === 1, "a team that is done is not folded: " + shownTeam());
+  for (const fields of ["said blocked", "said not done", "report ready"]) {
+    team({ links: [LINKS[1]], fields });
+    must(has("Write the tests") === 1 && teamLine().props.text.startsWith("▾"), "a worker that is not done, or has a report, is folded: " + fields);
+  }
+  team({ links: [LINKS[1]] });
+  tap(tapTarget(teamLine()));
+  must(teamLine().props.text === "▾ 1 worker · 1 done" && has("Write the tests") === 1 && dots() === 0, "a click does not open the team");
+  tap(tapTarget(teamLine()));
+  must(teamLine().props.text.startsWith("▸") && has("Write the tests") === 0, "a second click does not fold the team");
+});
+check("a report that cannot be sent any more asks nothing of the owner, and its worker folds", () => {
+  team({ links: [LINKS[1]], fields: "report unconfirmed" });
+  must(has("1 report") === 1 && has("report") === 1 && has("Write the tests") === 1, "a report that can still be sent does not show");
+  // Refused for good and copied, or a lead with no session id (Codex): there is no later click that could clear the count.
+  for (const over of [{ fields: "report unsafe-tag" }, { fields: "report nolead" }, { fields: "report sent" }, { fields: "report ready", sess: "" }]) {
+    team({ links: [LINKS[1]], ...over });
+    must(has("1 report") === 0 && teamLine().props.text === "▸ 1 worker · 1 idle", "a report with nothing left to do: " + JSON.stringify(over) + " " + teamLine().props.text);
+  }
+  // The result of a try comes before the other marks of the worker.
+  team({ fields: "ctx 91% · report unconfirmed" });
+  must(has("unconfirm…") === 1, "the worker's line does not say what became of the report: " + shownTeam());
+});
+check("the line of a lead stays narrow with many workers, and folds nothing while a search or a filter is on", () => {
+  const ws = (tabs, links) => ({ id: "ws-many", title: "many", directory: "/work/many", color: "#336699", selected: true, unread: 0, prs: [],
+    description: ["/work/many", "@home: " + HOME, "@crew: " + links.join(";"), "boss: opus"].join(" | "), tabs, agents: tabs.map((t, i) => agent("m" + i, t.id, "idle", "claude")) });
+  const ids = Array.from({ length: 13 }, (_, i) => "66666666-0000-0000-0000-0000000000" + (10 + i));
+  ctx.__setData("workspaces", JSON.stringify([ws(ids.map((id, i) => tab(20 + i, i ? "[w" + i + "] x" : "[boss] x", { id })), ids.slice(1).map((id, i) => id + "=" + ids[0] + "=Task " + i))]));
+  must(teamLine().props.text === "▸ 12 workers · 12 idle", "the line: " + teamLine().props.text);
+  must(subtree(tapTarget(teamLine())).filter((n) => n.type === "circle").length === 6, "a dot for each of 12 workers makes the row wider than a narrow panel");
+  const field = reachable().find((n) => n.type === "textfield" && n.props.placeholder === "Search agents");
+  ctx.__dispatch(field.id, "edit", JSON.stringify({ text: "many" }));
+  must(teamLine().props.text === "12 workers · 12 idle" && has("Task 3") === 1, "a search does not open the lines, or shows a fold mark that does nothing");
+  tap(tapTarget(teamLine()));
+  ctx.__dispatch(field.id, "edit", JSON.stringify({ text: "" }));
+  must(teamLine().props.text.startsWith("▸"), "a click during a search changed the fold");
+});
+check("a worker whose lead is not in view keeps its own row, with a pill that names the lead", () => {
+  const alone = (why) => must(has("[wk-4]") === 1 && helpText().includes("← Site search rework") && all().some((t) => t.startsWith("← Site")), why + ": " + shownTeam());
+  // The group of the lead is folded: a worker of another workspace must not go with it.
+  team();
+  tap(withText((t) => t === "▾")[0]);
+  must(has("[Site search rework]") === 0, "the group of the lead did not fold");
+  alone("the folded group of the lead hides a worker of another workspace");
+  tap(withText((t) => t === "▸")[0]);
+  // A search finds a worker by its task, the text that its line shows.
+  const field = reachable().find((n) => n.type === "textfield" && n.props.placeholder === "Search agents");
+  ctx.__dispatch(field.id, "edit", JSON.stringify({ text: "write the tests" }));
+  alone("a search for the task of a worker");
+  must(has("[solo-2]") === 0, "the search shows other sessions");
+  ctx.__dispatch(field.id, "edit", JSON.stringify({ text: "" }));
+  // A filter that leaves the lead out, and the view by state (no groups there, so no lines under a lead).
+  tap(withText((t) => t === "1 working")[0]);
+  must(has("[Site search rework]") === 0 && all().filter((t) => t.startsWith("← Site")).length === 1, "the filter: " + shownTeam());
+  tap(withText((t) => t === "1 working")[0]);
+  tap(withText((t) => t === "By state")[0]);
+  must(!teamLine(), "the view by state has the line of a lead");
+  alone("the view by state");
+  tap(withText((t) => t === "Sessions")[0]);
+  // A pin is the owner's own place for a session.
+  team({ marks: ["@pin: wk-4"] });
+  must(has("PINNED") === 1, "no pinned block");
+  alone("a pinned worker");
+});
+check("a chain of leads, a circle or a malformed link never hides a session", () => {
+  const names = ["[Site search rework]", "[solo-2]"];
+  // wk-4 works for the Codex worker, which works for the lead: one level stands under a lead, the next keeps its row.
+  team({ links: [LINKS[0], C(4) + "=" + C(3) + "=Write the tests"] });
+  must(names.every((t) => has(t) === 1) && has("Build the API") === 1 && has("[wk-4]") === 1 && has("← codex") === 1, "a chain: " + shownTeam());
+  team({ links: [C(3) + "=" + C(1) + "=A", C(1) + "=" + C(3) + "=B"] });
+  must(names.every((t) => has(t) === 1) && withText((t) => t === "codex" || t === "Codex").length >= 1 && has("[wk-4]") === 1, "a circle: " + shownTeam());
+  for (const bad of [C(4) + "=" + C(4) + "=Own lead", C(4) + "=x=Task", C(4) + "=" + C(1), C(4) + "=" + C(1) + "=Task=more", C(4) + "=" + C(1) + "=$(id)", C(4) + "=" + C(9) + "=No such tab"]) {
+    team({ links: [bad] });
+    must(has("[wk-4]") === 1 && !teamLine() && !all().some((t) => t.startsWith("← ")), "a malformed link counts: " + bad);
+  }
+  ctx.__setData("workspaces", JSON.stringify(workspaces));
+});
+// The watcher's time is that of the tab, so it says nothing about which of two records of the tab is the newer one.
+check("with the watcher's time on a tab, the newest of its two cmux records still wins", () => {
+  const W = (n) => "99999999-0000-0000-0000-00000000000" + n;
+  ctx.__setData("workspaces", JSON.stringify([{
+    id: "99999999-0000-0000-0000-0000000000AA", title: "two", directory: "/work/two", color: "#336699", selected: true, unread: 0, prs: [],
+    description: ["/work/two", "@home: " + HOME, W(1) + ": tool opencode · since " + (EPOCH - 60)].join(" | "),
+    tabs: [tab(1, "two records", { id: W(1) })],
+    agents: [{ ...agent("old", W(1), "idle", "claude"), lastActivityAt: EPOCH - 9000 }, { ...agent("new", W(1), "idle", "opencode"), lastActivityAt: EPOCH - 90 }],
+  }]));
+  must(withText((t) => t === "Send /context").length === 0, "the row is that of the old claude record: it offers a command that opencode does not have");
+  ctx.__setData("workspaces", JSON.stringify(workspaces));
+});
+// A Claude Code session in VS Code, in another terminal or in the background has no cmux tab, so cmux does not know it.
+check("a session that runs outside cmux has a row and is in the head counts; a tap does nothing, as the panel cannot open it", () => {
+  const item = (pid, where, look, name, folder = "docs") => [pid, where, look, EPOCH - 300, folder, name].join("=");
+  const outside = (...items) => ctx.__setData("workspaces", JSON.stringify([{ ...workspaces[0], description: apiDescription + " | @outside: " + items.join(";") }, ...workspaces.slice(1)]));
+  const shown = (t) => withText((x) => x === t).length;
+  const field = () => reachable().find((n) => n.type === "textfield" && n.props.placeholder === "Search agents");
+  const search = (text) => ctx.__dispatch(field().id, "edit", JSON.stringify({ text }));
+  ctx.__setData("workspaces", JSON.stringify(workspaces));
+  must(shown("OUTSIDE CMUX") === 0, "the block shows with nothing in it");
+  outside(item(206, "VS Code", "idle", "tokens report"), item(208, "background", "needs_input", "far-g8", ""));
+  must(shown("OUTSIDE CMUX") === 1 && shown("[tokens report]") === 1 && shown("VS Code · docs") === 1 && shown("[far-g8]") === 1 && shown("background") === 1, "no rows: " + textOf());
+  must(shown("2 need you") === 1 && shown("3 idle") === 1 && shown("2 working") === 1, "the head does not count them");
+  const row = parentOf(parentOf(withText((t) => t === "[tokens report]")[0].id).id);
+  must(subtree(row).some((n) => n.props.text === "5m") && subtree(row).some((n) => /cannot open it/.test(n.props.help ?? "")), "the row does not say since when, or that the panel cannot open it");
+  must(!tapTarget(withText((t) => t === "[tokens report]")[0]), "a tap on the row does something");
+  // The one that waits is a card, as a session in a tab is; a wait of more than a day goes back to the block.
+  const block = (name) => { const texts = withText(() => true).map((n) => n.props.text); return texts.slice(0, texts.indexOf("[" + name + "]")).filter((t) => ["NEEDS YOU", "OUTSIDE CMUX"].includes(t)).pop(); };
+  must(block("far-g8") === "NEEDS YOU" && block("tokens report") === "OUTSIDE CMUX", "a session outside cmux that waits is no card: " + block("far-g8"));
+  const outsideCount = () => { const texts = withText(() => true).map((n) => n.props.text); return texts[texts.indexOf("OUTSIDE CMUX") + 1]; };
+  must(outsideCount() === "1", "the block also counts the one that is a card: " + outsideCount());
+  outside(item(206, "VS Code", "idle", "tokens report"), item(208, "background", "needs_input", "far-g8", "").replace(String(EPOCH - 300), String(EPOCH - 90000)));
+  must(shown("1 older than a day") === 1 && shown("[far-g8]") === 1 && block("far-g8") === "OUTSIDE CMUX", "an old wait outside cmux is a card, or is gone: " + block("far-g8"));
+  outside(item(206, "VS Code", "idle", "tokens report"), item(208, "background", "needs_input", "far-g8", ""));
+  // A chip keeps the rows that it counts; "Here" and the view by state.
+  tap(withText((t) => t === "2 need you")[0]);
+  must(shown("[far-g8]") === 1 && shown("[tokens report]") === 0, "the needs filter");
+  tap(withText((t) => t === "2 need you")[0]);
+  tap(tapTarget(withText((t) => t === "Here")[0]));
+  must(shown("OUTSIDE CMUX") === 0, "Here shows a session of no workspace");
+  search("vs code");
+  must(shown("[tokens report]") === 1, "a search with Here on does not find a session outside cmux");
+  search("");
+  tap(tapTarget(withText((t) => t === "Here")[0]));
+  tap(withText((t) => t === "By state")[0]);
+  must(shown("OUTSIDE CMUX") === 1 && shown("[tokens report]") === 1, "the view by state leaves them out");
+  must(shown("[far-g8]") === 1 && block("far-g8") === "NEEDS YOU", "the view by state has the one that waits in another section: " + block("far-g8"));
+  tap(withText((t) => t === "Sessions")[0]);
+  search("vs code");
+  must(shown("[tokens report]") === 1 && shown("[far-g8]") === 0, "a search by place");
+  search("");
+  // Text from another program: an item of another form is left out.
+  for (const bad of ["x=VS Code=idle=1=docs=a", "1=VS Code=asleep=1=docs=a", "1=VS Code=idle=1=docs=$(id)", "1=VS Code=idle=1=docs=a=b", "1=VS Code=idle"]) {
+    outside(bad);
+    must(shown("OUTSIDE CMUX") === 0, "a malformed item shows: " + bad);
+  }
+  ctx.__setData("workspaces", JSON.stringify(workspaces));
+});
+check("five chips with a two-digit count stand on one line", () => {
+  // Seen on a real Mac: "you 3" stood alone on a second line, for 0.4 pt.
+  const id = (n) => "ABABABAB-0000-0000-0000-0000000000" + String(n).padStart(2, "0");
+  const ns = (from, to) => Array.from({ length: to - from + 1 }, (_, i) => from + i);
+  ctx.__setData("workspaces", JSON.stringify([{
+    id: "ws-chips", title: "ignored", directory: "/work/chips", color: "#336699", selected: true, unread: 0,
+    description: ["/work/chips", "@home: " + HOME, ...ns(1, 7).map((n) => "s-" + n + ": sonnet" + (n <= 3 ? " · next you read it" : "") + (n === 4 ? " · pr #7 open" : ""))].join(" | "),
+    tabs: ns(1, 17).map((n) => tab(1, n <= 7 ? "[s-" + n + "] Work " + n : "zsh " + n, { id: id(n), surfaceId: "SF-c" + n })),
+    agents: [...ns(1, 7).map((n) => agent("c" + n, id(n), "idle", "claude", { lastActivityAt: EPOCH - 7200 })),
+      ...ns(8, 17).map((n) => agent("c" + n, id(n), "ended", "claude", { lastActivityAt: EPOCH - 86400 }))], prs: [],
+  }]));
+  for (const n of withText((x) => x === "✕ Reset")) tap(n);  // a filter of an earlier check
+  const chips = reachable().filter((n) => n.props.cornerRadius === 12);
+  const shown = chips.map((c) => (c.children ?? []).map(node).map((n) => n.props.text).filter(Boolean).join(" "));
+  must(["PR 1", "1h+ 7", "you 3", "ended 10"].every((t) => shown.includes(t)), "the fixture has other chips: " + shown.join(", "));
+  const lineOf = (n) => { let p = parentOf(n.id); while (p && !/HStack/i.test(p.type)) p = parentOf(p.id); return p?.id; };
+  must(new Set(chips.map(lineOf)).size === 1 && lineOf(chips[0]), "the chips take more than one line: " + shown.join(", "));
   ctx.__setData("workspaces", JSON.stringify(workspaces));
 });
 

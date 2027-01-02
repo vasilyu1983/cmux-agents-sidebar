@@ -19,12 +19,13 @@ pidfile="$cache/watch.pid"
 log="$cache/watch.log"
 
 if [ "${1:-}" = "--loop" ]; then
-  # A pass runs after an agent hook event of cmux (a session starts or ends, a turn starts or ends, a session asks),
-  # and at the latest every 5 minutes, for the marks that only time changes (quiet, limits, tools read from the screen).
+  # A pass runs after an agent hook event of cmux (a session starts or ends, a turn starts or ends, a session asks) and
+  # after a tab closes (the tab of report-send.sh closes when its result is recorded), and at the latest every 5 minutes, for the marks that only time changes (quiet, limits, tools read from the screen).
   # The wait starts at the event number from before the pass, so an event during the pass starts the next pass at once.
   # A pass takes about 1 second; the 3-second pause after it joins a burst of events into one pass.
   events=(--name agent.hook.SessionStart --name agent.hook.UserPromptSubmit --name agent.hook.Stop
-    --name agent.hook.SubagentStop --name agent.hook.Notification --name agent.hook.SessionEnd)
+    --name agent.hook.SubagentStop --name agent.hook.Notification --name agent.hook.SessionEnd
+    --name surface.closed)
   while :; do
     # The log keeps error lines only; past 1 MB it starts again.
     [ "$(stat -f %z "$log" 2>/dev/null || echo 0)" -gt 1048576 ] && : > "$log"
