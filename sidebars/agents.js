@@ -1054,7 +1054,6 @@ const view = computed(() => {
     // "Close safe": ended tabs whose work is pushed or whose lane is gone (the "safe" pill).
     const safeTabs = [...rows.filter((r) => r.safe && !r.focused && r.surfaceId && !isPinned(w, r))
       .map((r) => ({ name: r.sessName || r.tabTitle, surfaceId: r.surfaceId })), ...leftovers];
-    const inside = rows.filter((r) => !r.place);
     const above = rows.filter((r) => r.place === "above").length, led = rows.filter((r) => r.place === "lead").length;
     for (const r of rows) {
       if (waits(r)) waiting.push(asCard(r));
@@ -1091,7 +1090,11 @@ const view = computed(() => {
     if (rows.length === 0) idle.push(out.pop());
     // A search looks inside folded groups too: a match in a folded group must show.
     if (collapsed()[w.id] && !query().trim()) continue;
-    for (const r of inside) expand(inGroup(r), out);
+    // A session that stands above leaves one line (upRow) in its place, so that its group does not look as if it lost it.
+    for (const r of rows) {
+      if (!r.place) expand(inGroup(r), out);
+      else if (r.place === "above") out.push({ ...r, key: "u:" + r.key, kind: "up", why: onTop(r) ? "needs you" : r.pinned ? "pinned" : "with its lead" });
+    }
   }
   // The AACC workers that wait for a Start belong to no workspace and no account: only a chip, an account or a search
   // hides them.
@@ -2381,6 +2384,23 @@ function outsideRow(entry) {
     .frame({ maxWidth: "infinity" });
 }
 
+// The place of a session that stands in NEEDS YOU or PINNED, in its own group: one dim line with no state and no menu,
+// which its row at the top has. A click opens its tab, as on any row.
+function upRow(entry) {
+  return HStack({ spacing: 0 }, [
+    ZStack({}, [guide(entry, 18)]).frame({ width: 13 }),
+    Text(() => "↑ " + (entry().sessName || entry().tabTitle)).font(10).monospaced().lineLimit(1).truncation("tail").layoutPriority(1).color(META).marginLeading(6)
+      .help(() => entry().tabTitle),
+    Text(() => " · " + entry().why).font(10).monospaced().lineLimit(1).fixedSize().color(META),
+    Spacer(),
+  ])
+    .paddingLeading(9).paddingTrailing(8).paddingVertical(1)
+    .cornerRadius(7).hoverBackground("#FFFFFF0D")
+    .frame({ maxWidth: "infinity" })
+    .marginLeading(inset(entry))
+    .onTap(() => jump(entry()));
+}
+
 function agentRow(entry) {
   const hot = () => entry().look === "needs_input" || entry().stalled;
   const need = () => needText(entry(), data.clock()?.epoch ?? 0);
@@ -2680,6 +2700,7 @@ sidebar(() =>
         if (entry.kind === "packet") return packetRow(e);
         if (entry.kind === "start") return startRow(e);
         if (entry.kind === "outside") return outsideRow(e);
+        if (entry.kind === "up") return upRow(e);
         if (entry.kind === "crew") return crewRow(e);
         if (entry.kind === "worker") return workerRow(e);
         return agentRow(e);

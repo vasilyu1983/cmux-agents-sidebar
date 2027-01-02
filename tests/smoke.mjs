@@ -1083,6 +1083,35 @@ check("the head counts both kinds of wait, and each session once; the you chip s
   must(withText((t) => t === "[e-lead]").length === 0, "e-lead shows under the needs filter");
   tap(withText((t) => t === "4 need you")[0]);
 });
+// Seen on a real Mac: a band said "1 · 1 above" with nothing under it, and the owner read that as a session that is missing.
+check("a session that stands above leaves one dim line in its group: it says where the session is, and a click opens its tab", () => {
+  ctx.__setData("workspaces", JSON.stringify(ownerData()));
+  const texts = () => reachable().map((n) => n.props.text);
+  const line = (n) => withText((t) => t === "↑ " + n);
+  const why = (n) => texts()[texts().indexOf("↑ " + n) + 1];
+  for (const n of ["e-decide", "e-ask", "e-cut", "e-run"]) {
+    must(line(n).length === 1 && line(n)[0].props.color === META && why(n) === " · needs you", n + " has no dim line in its group: " + textOf());
+    must(withText((t) => t === "[" + n + "]").length === 1, n + " shows a second row, not a line");
+  }
+  must(!line("e-kids").length && !line("e-lead").length, "a session that stands in its group has the line too");
+  // The line stands where the row would be: under the band, in the order of the tabs.
+  const at = ["6 · 4 above", "↑ e-decide", "↑ e-ask", "↑ e-cut", "↑ e-run", "[e-kids]"].map((t) => texts().indexOf(t));
+  must(at.every((x, i) => x >= 0 && (!i || x > at[i - 1])), "the order: " + at.join(" "));
+  must(withText((t) => t === "4 need you").length === 1 && withText((t) => t === "2 idle").length === 1, "the lines change the head counts");
+  const before = cmuxCalls().length;
+  tap(tapTarget(line("e-ask")[0]));
+  const calls = cmuxCalls().slice(before);
+  must(calls.length === 1 && calls[0].method === "surface.focus" && calls[0].params.surface_id === "SF-2" && calls[0].params.workspace_id === "ws-owner", "the tap: " + JSON.stringify(calls));
+  // A pinned session stands above too, and a folded group hides its lines with its rows.
+  const pinned = ownerData();
+  pinned[0].description += " | @pin: e-lead";
+  ctx.__setData("workspaces", JSON.stringify(pinned));
+  must(line("e-lead").length === 1 && why("e-lead") === " · pinned", "a pinned session has no line: " + textOf());
+  tap(withText((t) => t === "▾")[0]);
+  must(!texts().some((t) => String(t).startsWith("↑ e-")), "a folded group shows the lines");
+  tap(withText((t) => t === "▸")[0]);
+  ctx.__setData("workspaces", JSON.stringify(ownerData()));
+});
 check("the view by state shows a step for the owner in NEEDS YOU only; a card that turns into run gets Copy", () => {
   tap(withText((t) => t === "By state")[0]);
   must(withText((t) => t === "[e-run]").length === 1 && withText((t) => t === "[e-lead]").length === 1, "e-run is not in one section only");
@@ -2006,6 +2035,7 @@ check("a worker that waits for the owner is a NEEDS YOU card that names its lead
   team({ lead: "needs_input" });
   const at = ["NEEDS YOU", "[Site search rework]", "Build the API", "Write the tests", "2 · 1 above"].map((t) => all().indexOf(t));
   must(at.every((x, i) => x >= 0 && (!i || x > at[i - 1])) && has("2 · 2 above") === 1, "the workers are not with their lead: " + shownTeam());
+  must(has("↑ wk-4") === 1 && has(" · with its lead") === 2 && has(" · needs you") === 1, "the groups do not say where the workers and the lead are: " + shownTeam());
 });
 check("workers that are all done fold into the line of their lead; a click opens and closes them", () => {
   const dots = () => subtree(tapTarget(teamLine())).filter((n) => n.type === "circle").length;
