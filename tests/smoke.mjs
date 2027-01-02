@@ -1071,9 +1071,10 @@ check("a run card copies its exact command and runs nothing; a cut step without 
   must(clipboard[clipboard.length - 1] === "gh pr merge 7", "Copy wrote " + JSON.stringify(clipboard[clipboard.length - 1]));
   must(cmuxCalls().length === before, "Copy made a cmux call");
 });
-check("the head counts both kinds of wait; the you chip and the idle count stay as they were", () => {
+check("the head counts both kinds of wait, and each session once; the you chip stays as it was", () => {
   must(withText((t) => t === "4 need you").length === 1, "no head count \"4 need you\"");
-  must(withText((t) => t === "5 idle").length === 1, "the idle count changed");
+  // 6 sessions: a step for the owner is in "need you", so it is not in "idle" too.
+  must(withText((t) => t === "2 idle").length === 1, "the head counts a session twice: " + withText((t) => / idle$/.test(t)).map((n) => n.props.text).join(" | "));
   const you = withText((t) => t === "you").find((x) => parentOf(x.id)?.children.map(node).some((m) => m?.props.text === "4"));
   must(you, "the you chip does not count the 4 sessions whose step is yours");
   // The head count taps into the needs filter, which shows both kinds.
@@ -1388,6 +1389,23 @@ check("two or more empty workspaces fold into one line that opens on a click; a 
   ctx.__setData("workspaces", JSON.stringify(workspaces));
 });
 
+// Seen on a real Mac: two ended sessions stood in a workspace that the panel called idle, and nothing said so.
+check("an idle workspace says how many ended sessions its tabs hold", () => {
+  const ws = (id, dir, over) => ({ id, title: "ignored", directory: dir, description: dir, color: "#336699", selected: false, unread: 0, tabs: [], agents: [], prs: [], ...over });
+  ctx.__setData("workspaces", JSON.stringify([ws("ws-d", "/work/plain", { selected: true }),
+    ws("ws-e", "/work/held", { tabs: [tab(1, "[h-1 ended] t", { id: B(1) }), tab(2, "[h-2 ended] t", { id: B(2) })],
+      // One with a cmux record (and a helper run in the same tab), one that only the watcher knows.
+      agents: [agent("h-1", B(1), "ended", "claude", { lastActivityAt: EPOCH - 86400 }), agent("h-1b", B(1), "ended", "claude", { lastActivityAt: EPOCH - 90000 })],
+      description: "/work/held | " + B(2) + ": ended · sess 11111111-2222-3333-4444-555555555555 · gone · safe" })]));
+  const fold = () => parentOf(withText((t) => t === "2 idle workspaces")[0].id);
+  tap(fold());
+  const notes = withText((t) => /^\d+ ended$/.test(t));
+  must(notes.length === 1 && notes[0].props.text === "2 ended" && subtree(parentOf(notes[0].id)).some((n) => n.props.text === "held"),
+    "the idle line: " + notes.map((n) => n.props.text).join(" | "));
+  tap(fold());
+  ctx.__setData("workspaces", JSON.stringify(workspaces));
+});
+
 check("the new mark keeps its own width on one line, so a full row cannot squeeze it into one letter a line", () => {
   const marks = withText((t) => t === "new");
   must(marks.length >= 1 && marks.every((n) => n.props.fixedSize === true && n.props.lineLimit === 1), "a new mark can wrap");
@@ -1680,7 +1698,8 @@ check("Antigravity watcher state overrides stale cmux working status, shows titl
   ]));
   const texts = reachable().map((n) => n.props?.text).filter(Boolean);
   must(texts.includes("Cosmic Audit"), "generic Terminal title was not replaced by sessTitle: " + texts.join(" | "));
-  must(texts.includes("1 idle") && !texts.includes("1 working"), "stale cmux working status was not overridden by state idle: " + texts.join(" | "));
+  // Only an idle session can owe a step, and the head counts it once: in "need you", not in "idle" too.
+  must(texts.includes("1 need you") && !texts.includes("1 idle") && !texts.includes("1 working"), "stale cmux working status was not overridden by state idle: " + texts.join(" | "));
   must(texts.includes("review") && texts.includes("check the diff"), "no card with the step of the idle Antigravity session");
   must(texts.includes("Neon"), "model column missing for Antigravity session");
   const before = cmuxCalls().length;
@@ -2069,6 +2088,41 @@ check("a chain of leads, a circle or a malformed link never hides a session", ()
   for (const bad of [C(4) + "=" + C(4) + "=Own lead", C(4) + "=x=Task", C(4) + "=" + C(1), C(4) + "=" + C(1) + "=Task=more", C(4) + "=" + C(1) + "=$(id)", C(4) + "=" + C(9) + "=No such tab"]) {
     team({ links: [bad] });
     must(has("[wk-4]") === 1 && !teamLine() && !all().some((t) => t.startsWith("← ")), "a malformed link counts: " + bad);
+  }
+  ctx.__setData("workspaces", JSON.stringify(workspaces));
+});
+// A Claude Code session in VS Code, in another terminal or in the background has no cmux tab, so cmux does not know it.
+check("a session that runs outside cmux has a row and is in the head counts; a tap does nothing, as the panel cannot open it", () => {
+  const item = (pid, where, look, name, folder = "docs") => [pid, where, look, EPOCH - 300, folder, name].join("=");
+  const outside = (...items) => ctx.__setData("workspaces", JSON.stringify([{ ...workspaces[0], description: apiDescription + " | @outside: " + items.join(";") }, ...workspaces.slice(1)]));
+  const shown = (t) => withText((x) => x === t).length;
+  const field = () => reachable().find((n) => n.type === "textfield" && n.props.placeholder === "Search agents");
+  const search = (text) => ctx.__dispatch(field().id, "edit", JSON.stringify({ text }));
+  ctx.__setData("workspaces", JSON.stringify(workspaces));
+  must(shown("OUTSIDE CMUX") === 0, "the block shows with nothing in it");
+  outside(item(206, "VS Code", "idle", "tokens report"), item(208, "background", "needs_input", "far-g8", ""));
+  must(shown("OUTSIDE CMUX") === 1 && shown("[tokens report]") === 1 && shown("VS Code · docs") === 1 && shown("[far-g8]") === 1 && shown("background") === 1, "no rows: " + textOf());
+  must(shown("2 need you") === 1 && shown("3 idle") === 1 && shown("2 working") === 1, "the head does not count them");
+  const row = parentOf(parentOf(withText((t) => t === "[tokens report]")[0].id).id);
+  must(subtree(row).some((n) => n.props.text === "5m") && subtree(row).some((n) => /cannot open it/.test(n.props.help ?? "")), "the row does not say since when, or that the panel cannot open it");
+  must(!tapTarget(withText((t) => t === "[tokens report]")[0]), "a tap on the row does something");
+  // A chip keeps the rows that it counts; "Here" and the view by state.
+  tap(withText((t) => t === "2 need you")[0]);
+  must(shown("[far-g8]") === 1 && shown("[tokens report]") === 0, "the needs filter");
+  tap(withText((t) => t === "2 need you")[0]);
+  tap(tapTarget(withText((t) => t === "Here")[0]));
+  must(shown("OUTSIDE CMUX") === 0, "Here shows a session of no workspace");
+  tap(tapTarget(withText((t) => t === "Here")[0]));
+  tap(withText((t) => t === "By state")[0]);
+  must(shown("OUTSIDE CMUX") === 1 && shown("[tokens report]") === 1, "the view by state leaves them out");
+  tap(withText((t) => t === "Sessions")[0]);
+  search("vs code");
+  must(shown("[tokens report]") === 1 && shown("[far-g8]") === 0, "a search by place");
+  search("");
+  // Text from another program: an item of another form is left out.
+  for (const bad of ["x=VS Code=idle=1=docs=a", "1=VS Code=asleep=1=docs=a", "1=VS Code=idle=1=docs=$(id)", "1=VS Code=idle=1=docs=a=b", "1=VS Code=idle"]) {
+    outside(bad);
+    must(shown("OUTSIDE CMUX") === 0, "a malformed item shows: " + bad);
   }
   ctx.__setData("workspaces", JSON.stringify(workspaces));
 });

@@ -922,6 +922,16 @@ for pid, record in ((203, {"name": "old-c3", "sessionId": "cccccccc" + SID[8:], 
                            "statusUpdatedAt": 1798800000123, "kind": "bg", "jobId": "dddddddd"}),
                     (205, {"name": "sum-e5", "sessionId": "eeeeeeee" + SID[8:], "status": "busy", "kind": "interactive", "entrypoint": "sdk-cli"})):
     write(os.path.join(e2e_home, ".claude", "sessions", f"{pid}.json"), json.dumps({"pid": pid, "cwd": moved_repo if pid != 205 else e2e_home, **record}))
+# Sessions with no tab in cmux: in VS Code (206), and in the background from a tab that is closed now (208). Not listed: a
+# record that stayed when its program ended (207), one whose pid another program has now (209), and a run with no screen (210).
+os.mkdir(os.path.join(e2e_home, "docs"))
+for pid, record in ((206, {"name": "tokens report; the = plan", "status": "idle", "statusUpdatedAt": 1798790000123, "kind": "interactive", "entrypoint": "claude-vscode"}),
+                    (207, {"name": "left-f7", "status": "busy", "kind": "interactive", "entrypoint": "cli"}),
+                    (208, {"name": "Проверка", "status": "waiting", "statusUpdatedAt": 1798780000123, "kind": "bg", "jobId": "ffffffff", "entrypoint": "cli"}),
+                    (209, {"name": "other-h9", "status": "busy", "kind": "interactive", "entrypoint": "cli"}),
+                    (210, {"name": "sum-i1", "status": "busy", "kind": "interactive", "entrypoint": "sdk-cli"})):
+    write(os.path.join(e2e_home, ".claude", "sessions", f"{pid}.json"),
+          json.dumps({"pid": pid, "sessionId": f"{pid}aaaaa" + SID[8:], "cwd": os.path.join(e2e_home, "docs"), **record}))
 codex = subprocess.Popen(["sleep", "30"], cwd=ov("ov-w"))
 # Tab 4 runs OpenCode (a pid with no process: no folder); its screen shows only a pulse frame, which is busy for
 # OpenCode only, so "screen working" proves that the pass hands each tab's tool to screen_state.
@@ -929,6 +939,9 @@ ps_text = "\n".join([f"201 ttys001 claude CMUX_SURFACE_ID={tab_id(1)}", f"202 tt
                      f"{codex.pid} ttys003 codex CMUX_SURFACE_ID={tab_id(3)}", f"999999 ttys004 opencode CMUX_SURFACE_ID={tab_id(4)}",
                      f"203 ttys009 claude CMUX_SURFACE_ID={tab_id(9)}", f"204 ?? claude CMUX_SURFACE_ID={tab_id(9)}",
                      f"205 ttys010 claude -p CMUX_SURFACE_ID={tab_id('A')}",
+                     "206 ?? /x/.vscode/extensions/anthropic.claude-code/native-binary/claude --output-format stream-json HOME=/x",
+                     f"208 ?? /x/Application Support/Claude/claude.app/Contents/MacOS/claude --session-id x CMUX_SURFACE_ID={tab_id('F')}",
+                     "209 ttys011 vim notes.md PATH=/x/claude/bin", "210 ?? claude -p HOME=/x",
                      # main-a1 leads an AACC worker: the command that waits for it runs in the tab of main-a1.
                      f"999998 ttys001 /opt/bin/python3 -P -m aacc wait --lead {'a' * 12} --db /x/piano.db HOME=/x CMUX_SURFACE_ID={tab_id(1)} X=1"])
 # An earlier pass learned that main-a1 started the Codex worker in tab 3: days ago, so its launch line no longer counts.
@@ -1012,6 +1025,10 @@ check("a whole pass lists the AACC workers that wait for the owner's Start, with
                             f"{'3' * 12}=grok=1800000000=shop api=Grant taken back=;"
                             # The board starts workers by itself only for a lead that is still on it.
                             f"{'6' * 12}=codex=1800000000=shop api=Lead put away=")
+# Seen on a real Mac: a session in VS Code had no row, since the panel knows cmux tabs only.
+check("a whole pass lists the live Claude Code sessions that run in no cmux tab, one that waits first, with where each one runs,"
+      " and a name also when it has no Latin letters",
+      parts.get("@outside") == "@outside: 208=background=needs_input=1798780000=docs=session 208;206=VS Code=idle=1798790000=docs=tokens report the plan")
 check("a whole pass links the tab of a worker, also a Codex one, to the tab of its lead", parts.get("@crew") == f"@crew: {tab_id(3)}={tab_id(1)}=Fix it now")
 # Each pass put one more label on such a title: one live title had grown to 43,000 characters.
 check("a whole pass gives an ended tab one label, whatever its name, and leaves a title that is right alone",

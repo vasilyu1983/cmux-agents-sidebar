@@ -605,6 +605,21 @@ const aaccStarts = computed(() => {
   }
   return Object.values(found);
 });
+// Claude Code sessions that run in no cmux tab (VS Code, another terminal, the background): "@outside: <pid>=<where>=<state>=
+// <epoch>=<folder>=<name>;..." from label-tabs.py. cmux does not know them, so the panel lists them but cannot open them.
+const outsideRuns = computed(() => {
+  const found = {};
+  for (const w of data.workspaces() ?? []) {
+    const part = descOf(w).split(" | ").find((p) => p.startsWith("@outside: "));
+    for (const item of part ? part.slice(10).split(";").slice(0, 24) : []) {
+      const [pid, where, look, at, folder, name, ...more] = item.split("=");
+      if (more.length || !/^\d{1,10}$/.test(pid ?? "") || !/^(?:needs_input|working|idle)$/.test(look ?? "") || !/^\d{1,12}$/.test(at ?? "")
+        || !/^[A-Za-z0-9 .,:()\/'-]{0,12}$/.test(where ?? "") || !/^[A-Za-z0-9 .,:()\/'-]{0,24}$/.test(folder ?? "") || !/^[A-Za-z0-9 .,:()\/'-]{1,48}$/.test(name ?? "")) continue;
+      found[pid] = { key: "o:" + pid, kind: "outside", look, at: Number(at), name: "[" + name + "]", place: [where, folder].filter(Boolean).join(" · "), wsColor: "#A0A0A5" };
+    }
+  }
+  return Object.values(found);
+});
 // Workers and their leads: "@crew: <the worker's tab>=<the lead's tab>=<task>;..." from label-tabs.py. The link goes by tab, so
 // a lead can have any name, and a Codex tab, which has none, can lead or work too. leadOf: worker tab id -> { tab: the
 // lead's tab id, task }. leads: lead tab id -> { name, tabId, wsId, sid, queued: its workers that wait for a Start on the
@@ -1071,6 +1086,7 @@ const view = computed(() => {
       folded: Boolean(collapsed()[w.id]) && !query().trim(),
       wsSelected: w.selected,
       dots: rows.map(dotColor),
+      ended: rows.length ? 0 : endedIn(w, sessionsOf(w)),
     });
     if (rows.length === 0) idle.push(out.pop());
     // A search looks inside folded groups too: a match in a folded group must show.
@@ -1083,6 +1099,12 @@ const view = computed(() => {
     .map((s) => ({ ...s, forLead: crew().leads[s.lead] ? "for " + crew().leads[s.lead].name : "" }));
   chips.needs += starts.length;
   if (!filter() || filter() === "needs") waiting.push(...starts);
+  // The sessions outside cmux belong to no workspace and no account. The needs and working chips keep those that they count.
+  const runs = acctFilter() || !scopeAll() ? [] : outsideRuns().filter((o) => matches(o.name) || matches(o.place));
+  chips.needs += runs.filter((o) => o.look === "needs_input").length;
+  chips.working += runs.filter((o) => o.look === "working").length;
+  const outside = runs.filter((o) => !filter() || { needs: "needs_input", working: "working" }[filter()] === o.look);
+  if (outside.length) outside.unshift({ key: "h:outside", kind: "header", needsYou: true, wsTitle: "OUTSIDE CMUX", wsColor: "#A0A0A5", count: outside.length });
   // "Needs you": every waiting session of every workspace (an ask or a step for the owner), longest wait first, above
   // the groups. A wait with no known start sorts first. The idea of one place per session, by state, is that of the
   // session lists of Zellij, Orca and T3 Code.
@@ -1109,8 +1131,10 @@ const view = computed(() => {
     }
     const after = list.findIndex((e) => e.kind === "header" && e.key !== "h:state:NEEDS YOU");
     list.splice(after < 0 ? list.length : after, 0, ...ready);
+    list.push(...outside);
     return { rows: list, chips, accts };
   }
+  out.push(...outside);
   // Two or more empty workspaces fold into "N idle workspaces"; one keeps its own line.
   if (idle.length === 1) out.push(idle[0]);
   else if (idle.length > 1) {
@@ -1441,9 +1465,12 @@ const headLimits = computed(() => {
   }));
 });
 
+// The ended sessions in the tabs of a workspace. Ended runs of one tab count as one.
+const endedIn = (w, models) =>
+  new Set((w.agents ?? []).filter((a) => a.status === "ended").map((a) => a.panelId)).size + endedTabs(w, models).length;
 const counts = computed(() => {
   const all = data.workspaces() ?? [];
-  // owed: idle sessions whose next step is the owner's. They stay in idle too; the head adds them to "need you".
+  // owed: idle sessions whose next step is the owner's. They stay in idle too; the head counts them in "need you" only.
   const c = { working: 0, needs_input: 0, idle: 0, ended: 0, owed: 0 };
   for (const w of all) {
     // One live agent per tab (matching onePerTab in the list), and ended runs of one tab count as one.
@@ -1454,14 +1481,9 @@ const counts = computed(() => {
       if (c[status] !== undefined) c[status] += 1;
       if (owes(a, sess)) c.owed += 1;
     }
-    const folded = new Set();
-    for (const a of w.agents ?? []) {
-      if (a.status !== "ended" || folded.has(a.panelId)) continue;
-      folded.add(a.panelId);
-      c.ended += 1;
-    }
-    c.ended += endedTabs(w, models).length;
+    c.ended += endedIn(w, models);
   }
+  for (const o of outsideRuns()) c[o.look] += 1;
   return c;
 });
 
@@ -1859,6 +1881,8 @@ function emptyRow(entry) {
       HStack({ spacing: 7 }, [
         Capsule().fill(() => seen(entry().wsColor)).frame({ width: 4, height: 12 }),
         Text(() => entry().wsTitle || "untitled").font(11).monospaced().weight("medium").color(() => ink(entry().wsColor)).lineLimit(1).truncation("tail"),
+        // Its tabs still hold sessions that ended: a click selects the workspace, where the tabs are.
+        Text(() => (entry().ended ? entry().ended + " ended" : "")).font(10).monospaced().color(META).lineLimit(1).fixedSize(),
         Spacer(),
       ]).frame({ maxWidth: "infinity" }).onTap(selectWs(entry)),
       plusMark(entry).showOnHover(),
@@ -2337,6 +2361,26 @@ function startRow(entry) {
     .onTap(openAacc);
 }
 
+// A session outside cmux: its name and the time of its state, then where it runs and its folder. No tap: it has no tab.
+function outsideRow(entry) {
+  const help = "Runs outside cmux, so the panel cannot open it.";
+  return HStack({ spacing: 6 }, [gutter(entry), VStack({ spacing: 4 }, [
+    HStack({ spacing: 6 }, [
+      Text(() => entry().name).font(TITLE_PT).monospaced().weight("semibold").lineLimit(1).truncation("tail").layoutPriority(1)
+        .help(() => entry().name + " · " + help),
+      Spacer(),
+      Text(() => (entry().at ? fmtAgo((data.clock()?.epoch ?? 0) - entry().at) : "")).font(10).monospaced().lineLimit(1).fixedSize().color(META),
+    ]),
+    HStack({ spacing: 0 }, [
+      Text(() => entry().place).font(11).monospaced().color(META).lineLimit(1).truncation("tail").layoutPriority(1).help(help),
+      Spacer(),
+    ]),
+  ]).paddingVertical(4)])
+    .paddingLeading(9).paddingTrailing(8)
+    .background(rowBackground(entry)).cornerRadius(10)
+    .frame({ maxWidth: "infinity" });
+}
+
 function agentRow(entry) {
   const hot = () => entry().look === "needs_input" || entry().stalled;
   const need = () => needText(entry(), data.clock()?.epoch ?? 0);
@@ -2549,7 +2593,7 @@ sidebar(() =>
       headCount(() => counts().needs_input + counts().owed + aaccStarts().length, "need you", ORANGE, "needs"),
       headCount(() => counts().working, "working", BLUE_TEXT, "working"),
       // The idle chip means idle for 1 hour or more, and this count holds every idle session: no tap.
-      headCount(() => counts().idle, "idle", "#34C759"),
+      headCount(() => counts().idle - counts().owed, "idle", "#34C759"),
       headCount(() => (showEnded() ? counts().ended : 0), "ended", META),
       optional("watcher", () => watcherOff(), () => Text("watcher off").font(10).monospaced().lineLimit(1).fixedSize().color("#FF453A").help(WATCHER_HINT)),
       optional("cost", () => totalCost() >= 1, () => Text(() => "$" + Math.round(totalCost())).font(10).monospaced().color(META)),
@@ -2635,6 +2679,7 @@ sidebar(() =>
         if (entry.kind === "detail") return detailRow(e);
         if (entry.kind === "packet") return packetRow(e);
         if (entry.kind === "start") return startRow(e);
+        if (entry.kind === "outside") return outsideRow(e);
         if (entry.kind === "crew") return crewRow(e);
         if (entry.kind === "worker") return workerRow(e);
         return agentRow(e);

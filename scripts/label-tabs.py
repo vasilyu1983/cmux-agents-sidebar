@@ -176,6 +176,8 @@ BRIEF = re.compile(r"[Rr]ead and follow\s+`?([^\s`'\"]+\.md)\b")
 ENDED_SOURCE = re.compile(r"^\[([^\]]+?)(?: [!?]| ended)?\](?: |$)")
 SESSION_HOMES = {}  # session id -> the Claude Code folder that holds its record
 HEADLESS = set()  # pids of Claude Code runs without a screen ("claude -p"): a program starts them in the tab of its shell
+WHERE = {}  # pid of a Claude Code session -> the program that it runs in: "VS Code", "terminal", "background"
+OUTSIDE = []  # the "@outside" items: the live Claude Code sessions that run in no cmux tab
 SESSION_TITLES = {}  # session id -> the title of the session, for the names on the views page
 KINDS = ("tool results", "your messages", "replies", "thinking", "attachments")  # parts of the context, in this order
 EDIT_TOOLS = ("Edit", "Write", "NotebookEdit")
@@ -731,6 +733,9 @@ def claude_names():
             newest[session["pid"]] = at
             if session.get("entrypoint") == "sdk-cli":
                 HEADLESS.add(session["pid"])
+            entry = str(session.get("entrypoint") or "cli")
+            WHERE[session["pid"]] = ("background" if session.get("kind") == "bg"
+                                     else {"cli": "terminal", "claude-vscode": "VS Code"}.get(entry, entry.removeprefix("claude-")))
             if session.get("parkedJobId"):
                 parked[session["pid"]] = str(session["parkedJobId"])
             elif session.get("kind") == "bg" and session.get("jobId"):
@@ -1948,6 +1953,8 @@ def general_marks():
         found.append("@aacc: " + ";".join(AACC_QUEUE))
     if CREW:
         found.append("@crew: " + ";".join(CREW[:24]))
+    if OUTSIDE:
+        found.append("@outside: " + ";".join(OUTSIDE[:24]))
     if ACCOUNTS and DEFAULT_ACCOUNT:
         found.append("@primary: " + DEFAULT_ACCOUNT[0])
     if TAB_ACCOUNTS:
@@ -1982,6 +1989,16 @@ def leads_refresh(names, agy_live):
 def plain_title(text, limit=48):
     """The text with letters, digits and plain marks only: no " | ", ";", "=" or "·" that would split the description."""
     return " ".join(re.sub(r"[^A-Za-z0-9 .,:()/'-]", " ", str(text)).split())[:limit]
+
+
+def outside_refresh(names, pids):
+    """OUTSIDE gets one "<pid>=<where>=<state>=<epoch>=<folder name>=<session name>" per Claude Code session in pids: the live
+    ones that run in no cmux tab. The panel builds its rows from tabs, so it cannot know these. One that waits comes first,
+    then the latest change. A session with no known state reads idle."""
+    rows = [(status != "needs_input", -since, pid, status or "idle", FOLDERS.get(sid, ""), name)
+            for pid, (name, _waits, _stalled, _fields, status, since, sid) in names.items() if pid in pids and pid not in HEADLESS]
+    OUTSIDE[:] = [f"{pid}={plain_title(WHERE.get(pid, ''), 12)}={status}={int(-at / 1000)}={plain_title(os.path.basename(folder), 24)}={plain_title(name) or f'session {pid}'}"
+                  for _later, at, pid, status, folder, name in sorted(rows)]
 
 
 def aacc_refresh(waits, sessions):
@@ -3164,7 +3181,7 @@ def set_models(tree, models, strip):
         # gets fresh general parts, and keeps its other "@" parts.
         target = next((ref for ref, old in found.items() if " | @home: " in old), next(iter(found)))
         kept = [part for part in found[target].split(" | ")[1:]
-                if part.startswith("@") and not part.startswith(("@view: ", "@pin: ", "@hold: ", "@beat: ", "@home: ", "@week: ", "@limits: ", "@tools: ", "@profiles: ", "@primary: ", "@accts: ", "@cfg: ", "@packets: ", "@aacc: ", "@crew: ", "@proj: ", "@repo: "))]
+                if part.startswith("@") and not part.startswith(("@view: ", "@pin: ", "@hold: ", "@beat: ", "@home: ", "@week: ", "@limits: ", "@tools: ", "@profiles: ", "@primary: ", "@accts: ", "@cfg: ", "@packets: ", "@aacc: ", "@crew: ", "@outside: ", "@proj: ", "@repo: "))]
         strip = {target: kept + general_marks()}
     for workspace, old in found.items():
         parts = old.split(" | ")
@@ -3262,12 +3279,16 @@ def main():
     tab_profiles = {}  # surface id -> the start profile of the tool in that tab ("sandbox")
     tool_tabs = {}  # surface id -> (tool, pid) of the first process of an OVERLAP_TOOLS tool in that tab
     aacc_waits = {}  # AACC lead card id -> surface id of the tab where its wait command runs
+    no_tab = set()  # pids of the live claude programs with no tab in cmux
     part_fields = {}  # pid (Claude Code) or surface id (Antigravity) -> the fields of its part, which overlaps extend
     reports = reports_read(time.time())
     for line in run(["ps", "eww", "-ax", "-o", "pid=,tty=,command="]).stdout.splitlines():
         board_runs = board_runs or "cmux/scripts/dock-open-prs.sh" in line
         surface = SURFACE_ENV.search(line)
         parts = line.split(None, 2)
+        # The program only, as the first word: the Claude app keeps its claude in a folder with a space.
+        if len(parts) == 3 and parts[0].isdigit() and "claude" in parts[2].replace("/Application Support/", "/", 1).split(" ", 1)[0]:
+            no_tab.add(int(parts[0]))
         if not surface or len(parts) < 3 or not parts[0].isdigit():
             continue
         key, pid, command = surface.group(1).upper(), int(parts[0]), parts[2]
@@ -3303,6 +3324,8 @@ def main():
             name, waits, stalled, model, status, since, sid = names[pid]
             live.append((key, name, waits, stalled, model, status, since))
             past.append((key, sid, name, status, model))
+            if key in by_id and by_id[key][2]:
+                no_tab.discard(pid)
             fields = model + ([f"waits {clean(waits, 40)}"] if waits else []) + ([f"profile {profile.group(1)}"] if profile else [])
             # The session id (to match a tab with /resume, and the key of a pin) and the brief it started from.
             fields += ([f"sess {sid}"] if re.fullmatch(SESSION_ID, sid or "") else []) + path_fields([("brief", transcript_start(sid)[2] if sid else "")])
@@ -3402,6 +3425,7 @@ def main():
     sessions.update({key: (sid, name) for key, sid, name, *_rest in past})
     aacc_refresh(aacc_waits, sessions)
     crew_refresh(sessions, set(by_id))
+    outside_refresh(names, no_tab)
     cache_save()
     models = {space: [part if isinstance(part, str) else part[0] + " · ".join(part[1]) for part in parts]
               for space, parts in models.items()}
